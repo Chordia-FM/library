@@ -3,8 +3,9 @@
 Self-host your music with the published image. Your library pairs to the Chordia Hub and streams audio
 directly to clients. The Hub never sees your audio.
 
-> See also the top-level [`SELF_HOSTING.md`](../../SELF_HOSTING.md) for the binary/systemd install,
-> adding music, and the in-process TLS option.
+> The [readme](../README.md#on-linux-without-docker) has the install without Docker, and
+> [`config/chordia-library.example.toml`](../config/chordia-library.example.toml) every setting, with
+> the in-process TLS option.
 
 ## 1. Configure
 

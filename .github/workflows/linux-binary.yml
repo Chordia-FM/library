@@ -1,6 +1,6 @@
 name: Linux binary
 
-# The static Linux binary people download from a release (SELF_HOSTING.md): built, and tried out.
+# The static Linux binary people download from a release (README.md): built, and tried out.
 # ci.yml runs this for a `v*` tag. A pull request runs it only when it changes what gets linked: a
 # dependency's build script can break this build and leave the ordinary one alone, and nobody would
 # see it before the next release.
@@ -76,7 +76,7 @@ jobs:
         with:
           workspaces: library
           # No `cache-on-failure`, for the reason given on ci.yml's test job.
-      # Static musl build so the "curl and run" install in SELF_HOSTING.md works on any glibc
+      # Static musl build so the "curl and run" install in README.md works on any glibc
       # version and on musl distros (Alpine); musl-gcc came from musl-tools, installed above.
       - name: Build static release binary
         run: cargo build --release --target x86_64-unknown-linux-musl

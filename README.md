@@ -5,7 +5,7 @@
 > touches the Hub.
 
 [![CI](https://img.shields.io/badge/CI-passing-brightgreen)](#)
-[![Release](https://img.shields.io/badge/release-0.1.0-blue)](#)
+[![Release](https://img.shields.io/github/v/release/Chordia-FM/library)](https://github.com/Chordia-FM/library/releases/latest)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-orange)](./LICENSE)
 
 ## Overview
@@ -36,13 +36,97 @@ The server is **directly reachable**: open/forward `bind_port` on your router. T
 relay of normal streams. If you can't port-forward, front it with a tunnel (Cloudflare Tunnel /
 Tailscale), which is documented but not required.
 
-## Quick start
+## Install
+
+You need a [Chordia](https://chordia.dev) account and a 64-bit Intel or AMD machine that can read your
+music. The server is set up from the browser: the first time it starts it prints a one-time link.
+
+To listen from another device, or to share with friends, it also needs a public `https://` address:
+set it as `hub_endpoint` before you open that link. [`deploy/README.md`](./deploy/README.md) shows two
+ways to get one, a Cloudflare Tunnel or your own domain. Without it, only a browser on the same
+machine can play your music.
+
+### With Docker
 
 ```bash
-rustup update stable          # needs rustc >= 1.85
-cp config/chordia-library.example.toml chordia-library.toml   # edit paths
-cargo run                     # scans, indexes, serves on bind_port
-curl localhost:8443/health    # -> ok
+git clone https://github.com/Chordia-FM/library
+cd library/deploy
+cp .env.example .env                                         # MUSIC_DIR: your music folder
+cp chordia-library.prod.example.toml chordia-library.toml    # hub_endpoint: your https address
+```
+
+Edit both files, then start it and look for the link:
+
+```bash
+docker compose -f compose.prod.yaml up -d
+docker compose -f compose.prod.yaml logs library
+```
+
+### On Linux, without Docker
+
+One file that needs nothing else installed, on any distribution. Lower quality tiers and volume
+levelling use `ffmpeg` when it is there.
+
+```bash
+mkdir -p ~/chordia/data && cd ~/chordia
+curl -fLo chordia-library https://github.com/Chordia-FM/library/releases/latest/download/chordia-library-linux-x86_64
+chmod +x chordia-library
+ln -s /path/to/your/music data/music    # the server only sees folders inside data/music
+```
+
+Save this next to it as `chordia-library.toml`:
+
+```toml
+bind_port = 8443
+data_dir = "./data"
+backend_url = "https://api.chordia.dev"
+frontend_url = "https://chordia.dev"
+# hub_endpoint = "https://music.example.com"
+
+[scan]
+dedupe_reuploads = false    # true moves lower-quality copies of a track to data/superseded
+```
+
+Start it, open the link it prints, sign in and pick your folders:
+
+```bash
+./chordia-library
+```
+
+To keep it running after you log out and start it with the machine, stop it with Ctrl+C and make it a
+service:
+
+```bash
+sudo tee /etc/systemd/system/chordia-library.service >/dev/null <<EOF
+[Unit]
+Description=Chordia library
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=$USER
+WorkingDirectory=$HOME/chordia
+ExecStart=$HOME/chordia/chordia-library
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl enable --now chordia-library
+sudo journalctl -u chordia-library    # the link is here if you have not paired yet
+```
+
+### Update
+
+Keep the data folder (Docker: the `library-data` volume): it holds the index and the pairing.
+
+```bash
+# Docker, in library/deploy
+docker compose -f compose.prod.yaml pull && docker compose -f compose.prod.yaml up -d
+
+# Linux, in ~/chordia
+curl -fLo new https://github.com/Chordia-FM/library/releases/latest/download/chordia-library-linux-x86_64
+chmod +x new && mv new chordia-library && sudo systemctl restart chordia-library
 ```
 
 ## Configuration
@@ -61,7 +145,14 @@ compiler. On Windows with a Visual Studio newer than your cmake, set `CMAKE_GENE
 
 ## Development
 
+Building needs [`contracts`](https://github.com/Chordia-FM/contracts) and
+[`i18n`](https://github.com/Chordia-FM/i18n) checked out next to this repository.
+
 ```bash
+rustup update stable          # needs rustc >= 1.85
+cp config/chordia-library.example.toml chordia-library.toml   # edit paths
+cargo run                     # scans, indexes, serves on bind_port
+curl localhost:8443/health    # -> ok
 cargo test
 cargo clippy -- -D warnings
 sqlx migrate run --database-url sqlite://data/library.sqlite

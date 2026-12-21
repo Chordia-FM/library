@@ -13,7 +13,7 @@
 #   • Cloudflare Tunnel (recommended, no inbound ports): run `cloudflared tunnel --url
 #     http://localhost:8443`, then set its https URL as `hub_endpoint` in the toml.
 #   • Public VPS with a domain: add the edge overlay (see compose.edge.yaml).
-# See README.md and the workspace SELF_HOSTING.md for details.
+# See README.md for details.
 
 name: chordia-library
 
