@@ -1,10 +1,9 @@
 version: 2
 updates:
-  - package-ecosystem: cargo
-    directory: "/"
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
+  # No cargo entry: Cargo.toml path-depends on the sibling repos (../contracts, ../i18n), and
+  # Dependabot only reads files inside this repository, so every cargo run failed with
+  # "path_dependencies_not_reachable". Rust dependencies are updated by hand (`cargo update` with
+  # the siblings checked out, as CI does) until that changes.
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
