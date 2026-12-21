@@ -57,8 +57,8 @@ notify = "6"
 rand = "0.8"
 
 # Capability-token validation (same crate + feature flags as backend)
-jsonwebtoken = { version = "10", features = ["rust_crypto"] }
-ed25519-dalek = "2"
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
+ed25519-dalek = "3"
 base64 = "0.22"
 
 # Streaming
