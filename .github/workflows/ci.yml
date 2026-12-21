@@ -7,6 +7,11 @@ on:
   pull_request:
     branches: [main]
 
+# Only the newest push to a pull request matters; the ones before it are cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -21,7 +26,10 @@ permissions:
 
 jobs:
   test:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    # A pull request from a fork runs on GitHub's own machines, which are free for a public repository.
+    # The rest runs on our machines when the repository variable CI_RUNNER names them (they turn a fork's
+    # jobs away by themselves), and on Blacksmith's without it.
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-24.04' || vars.CI_RUNNER || 'blacksmith-4vcpu-ubuntu-2404' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -85,7 +93,7 @@ jobs:
     # container, so on aarch64 it dies with `cannot execute binary file: Exec format
     # error`. "Ships no artifact" is not sufficient to make a job architecture-agnostic —
     # a third-party action can carry a binary of its own. 2vCPU still applies.
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-24.04' || vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
