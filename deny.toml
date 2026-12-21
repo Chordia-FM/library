@@ -4,10 +4,6 @@
 [advisories]
 # RUSTSEC advisories accepted after review. All are transitive and have no fixed release.
 ignore = [
-  # rsa — Marvin timing side-channel (RUSTSEC-2023-0071). Reachable only via jsonwebtoken. Chordia
-  # signs and verifies all tokens with EdDSA (Ed25519) and never performs RSA private-key
-  # operations, so the timing oracle is not in our threat model. No patched release exists yet.
-  "RUSTSEC-2023-0071",
   # paste — unmaintained, no vulnerability (RUSTSEC-2024-0436). Transitive via lofty (audio tags).
   "RUSTSEC-2024-0436",
   # rustls-pemfile — unmaintained, no vulnerability (RUSTSEC-2025-0134); the code moved into
@@ -41,6 +37,34 @@ ignore = [
   "RUSTSEC-2026-0098",
   "RUSTSEC-2026-0099",
   "RUSTSEC-2026-0104",
+
+  # The rest were reviewed on 2026-12-21. Each one comes in through serenity 0.12.5 or songbird 0.6,
+  # whose newest releases still ask for the old version. Revisit when either has a new release.
+  #
+  # rustls 0.22 / rustls-webpki 0.102, the same gateway websocket as above. Session secrets in `Debug`
+  # output (RUSTSEC-2026-0346) needs a session store of our own that prints them, and there is none.
+  # The post-quantum downgrade (RUSTSEC-2026-0349) needs a post-quantum key exchange, which rustls
+  # 0.22 does not have. The distrusted emSign intermediates (RUSTSEC-2026-0382) all chain to the
+  # emSign ECC G3 root, which webpki-roots dropped in 1.0.10: keep webpki-roots at that or newer.
+  "RUSTSEC-2026-0346",
+  "RUSTSEC-2026-0349",
+  "RUSTSEC-2026-0382",
+  # crypto-bigint 0.5: timing differences in arithmetic on secrets (RUSTSEC-2026-0387). Used by the
+  # P-256 keys of DAVE, Discord's voice encryption (songbird → davey → p256 0.13). Those keys are made
+  # for one voice connection and thrown away. Tokens are checked with jsonwebtoken 12, on the fixed 0.7.
+  "RUSTSEC-2026-0387",
+  # curve25519-dalek 4: wrong results on AVX-512 (RUSTSEC-2026-0620). That code is only compiled by a
+  # nightly Rust and we build with stable. DAVE does not use Curve25519 either; it is only linked in.
+  "RUSTSEC-2026-0620",
+  # ringbuf 0.4: double free when dropping an element panics (RUSTSEC-2026-0293). songbird only puts
+  # plain bytes in it, and dropping a byte runs no code.
+  "RUSTSEC-2026-0293",
+  # chrono: unmaintained, no vulnerability (RUSTSEC-2026-0543). A default feature of serde-aux, which
+  # songbird uses to read numbers and booleans from ffprobe's output. No date code is called.
+  "RUSTSEC-2026-0543",
+  # pin-utils: unmaintained, no vulnerability (RUSTSEC-2026-0441). Transitive via davey → openmls →
+  # fluvio-wasm-timer, the same path as `instant` above.
+  "RUSTSEC-2026-0441",
 ]
 
 [licenses]
