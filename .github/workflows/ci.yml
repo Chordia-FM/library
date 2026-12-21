@@ -126,7 +126,7 @@ jobs:
         with:
           manifest-path: library/Cargo.toml
 
-  # On a `v*` tag: publish the GHCR image with semver + `latest` tags (SELF_HOSTING pulls `:latest`).
+  # On a `v*` tag: publish the GHCR image with semver + `latest` tags (deploy/compose.prod.yaml pulls `:latest`).
   image:
     needs: [test, audit]
     if: startsWith(github.ref, 'refs/tags/v')
@@ -193,7 +193,7 @@ jobs:
     uses: ./.github/workflows/linux-binary.yml
 
   # ... and attach it to the GitHub Release, fulfilling the
-  # `releases/latest/download/chordia-library-linux-x86_64` install path in SELF_HOSTING.md. This job
+  # `releases/latest/download/chordia-library-linux-x86_64` install path in README.md. This job
   # may write to the repository, so it compiles nothing.
   release:
     needs: linux-binary

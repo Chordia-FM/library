@@ -23,7 +23,7 @@ max_concurrent = 2
 
 # Terminate TLS at the edge (Cloudflare Tunnel or the nginx overlay) and serve plain HTTP here, which
 # is what browsers need. To instead have the library terminate HTTPS in-process and advertise its leaf
-# fingerprint for native-client pinning, set [tls] cert/key. See SELF_HOSTING.md.
+# fingerprint for native-client pinning, set [tls] cert/key (see the full reference above).
 
 [loudness]
 enabled = true
