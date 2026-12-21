@@ -19,6 +19,10 @@ use sha2::{Digest, Sha256};
 /// Install a process-wide rustls crypto provider (ring) once. Idempotent: a second call (or a
 /// provider already installed by another crate) is a no-op. Must run before building any TLS
 /// config.
+///
+/// rustls 0.23.48 marks ring deprecated because it has no post-quantum key exchange. The classical one
+/// still works; moving to aws-lc-rs is a change of its own.
+#[allow(deprecated)]
 pub fn install_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
