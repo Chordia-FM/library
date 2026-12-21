@@ -9,3 +9,10 @@
 # installs `lld` alongside the other build dependencies.
 [target.x86_64-unknown-linux-gnu]
 rustflags = ["-C", "link-arg=-fuse-ld=lld"]
+
+# The static release binary is linked by musl's own wrapper (from `musl-tools`), which looks for C
+# libraries in musl's folder only. The default, plain `cc`, looks in the system's: `libopus_sys` asks
+# for `libm`, and glibc's was linked into a musl program, which failed on `errno` and
+# `_dl_x86_cpu_features`. musl's `libm` is empty, as its maths is part of its libc.
+[target.x86_64-unknown-linux-musl]
+linker = "musl-gcc"

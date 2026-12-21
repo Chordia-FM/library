@@ -185,69 +185,26 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 
-  # On a `v*` tag: build the prebuilt Linux binary and attach it to the GitHub Release, fulfilling
-  # the `releases/latest/download/chordia-library-linux-x86_64` install path in SELF_HOSTING.md.
-  release:
+  # On a `v*` tag: build the prebuilt Linux binary. In a file of its own, because a pull request that
+  # changes dependencies builds it too.
+  linux-binary:
     needs: [test, audit]
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    uses: ./.github/workflows/linux-binary.yml
+
+  # ... and attach it to the GitHub Release, fulfilling the
+  # `releases/latest/download/chordia-library-linux-x86_64` install path in SELF_HOSTING.md. This job
+  # may write to the repository, so it compiles nothing.
+  release:
+    needs: linux-binary
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: library
-      - name: Pick sibling refs (this branch where the sibling has it, else main)
-        id: siblings
-        shell: bash
-        env:
-          HEAD_REF: ${{ github.head_ref }}
-        run: |
-          pick() {
-            if [ -n "$HEAD_REF" ] && git ls-remote --exit-code --heads "https://github.com/chordia-fm/$1.git" "refs/heads/$HEAD_REF" >/dev/null 2>&1; then
-              echo "$HEAD_REF"
-            else
-              echo main
-            fi
-          }
-          for s in contracts i18n; do echo "$s=$(pick "$s")" >> "$GITHUB_OUTPUT"; done
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: chordia-fm/contracts
-          path: contracts
-          ref: ${{ steps.siblings.outputs.contracts }}
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: chordia-fm/i18n
-          path: i18n
-          ref: ${{ steps.siblings.outputs.i18n }}
-      # lld, which `.cargo/config.toml` selects for the Linux target. Linking is most of what a
-      # rebuild spends its time on here — the compile is incremental, the link never is.
-      # musl-tools rides along in the same step: it supplies musl-gcc for the bundled libsqlite3 in
-      # the static build below, and the `apt-get update` index refresh — most of the cost of an apt
-      # step — was being paid twice for two small packages.
-      # cmake compiles libopus (the Discord bot's Opus encoder) from source with musl-gcc, so the
-      # static binary carries it too.
-      - name: Install lld + musl toolchain + cmake
-        run: sudo apt-get update && sudo apt-get install -y lld musl-tools cmake
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch, resolved 2026-09-12
-        with:
-          toolchain: stable
-          targets: x86_64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          workspaces: library
-          # No `cache-on-failure` here either, for the reason given on the test job above.
-      # Static musl build so the "curl and run" install in SELF_HOSTING.md works on any glibc
-      # version and on musl distros (Alpine); musl-gcc came from musl-tools, installed above.
-      - name: Build static release binary
-        run: cargo build --release --target x86_64-unknown-linux-musl
-        working-directory: library
-        env:
-          # cmake-rs hands the C compiler to libopus's build; point it at the musl one.
-          CC_x86_64_unknown_linux_musl: musl-gcc
-      - name: Stage binary
-        run: install -Dm755 library/target/x86_64-unknown-linux-musl/release/chordia-library chordia-library-linux-x86_64
+          name: chordia-library-linux-x86_64
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
