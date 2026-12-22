@@ -2,8 +2,9 @@ version: 2
 updates:
   # No cargo entry: Cargo.toml path-depends on the sibling repos (../contracts, ../i18n), and
   # Dependabot only reads files inside this repository, so every cargo run failed with
-  # "path_dependencies_not_reachable". Rust dependencies are updated by hand (`cargo update` with
-  # the siblings checked out, as CI does) until that changes.
+  # "path_dependencies_not_reachable". workflows/cargo-update.yml does it instead: each week it runs
+  # `cargo update` with the siblings checked out, as CI does, and opens a pull request. That stays
+  # within semver; a new major version still takes a person.
   - package-ecosystem: github-actions
     directory: "/"
     schedule:

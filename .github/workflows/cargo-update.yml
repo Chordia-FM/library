@@ -1,0 +1,86 @@
+name: Cargo update
+
+# Dependabot can't keep this crate's Rust dependencies current: Cargo.toml path-depends on
+# ../contracts and ../i18n, and Dependabot reads only this repository (see .github/dependabot.yml).
+# So once a week this checks both siblings out next to library/ the way CI does, runs `cargo update`,
+# and opens one pull request with the new Cargo.lock, or replaces the branch of the one still open
+# (anything else pushed to that branch goes with it).
+#
+# A pull request opened with GITHUB_TOKEN starts no workflows. So this starts CI on the branch itself:
+# its checks land on the same commit, and the pull request shows them.
+#
+# Opening the pull request needs "Allow GitHub Actions to create and approve pull requests", in the
+# organization's and this repository's Actions settings.
+on:
+  schedule:
+    - cron: "0 5 * * 1" # Mondays
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
+    permissions:
+      contents: write # the branch
+      pull-requests: write # the pull request
+      actions: write # starting CI on the branch
+    env:
+      BRANCH: deps/cargo-update
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: library
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: chordia-fm/contracts
+          path: contracts
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: chordia-fm/i18n
+          path: i18n
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch, resolved 2026-09-12
+        with:
+          toolchain: stable
+      - name: cargo update
+        working-directory: library
+        run: cargo update 2>&1 | tee "$RUNNER_TEMP/update.log"
+      - name: Open or update the pull request, and start CI on it
+        working-directory: library
+        shell: bash
+        run: |
+          set -euo pipefail
+          open=$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')
+          if git diff --quiet -- Cargo.lock; then
+            echo "Cargo.lock is up to date."
+            [ -z "$open" ] || gh pr close "$open" --delete-branch --comment "main already has these versions or newer."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git commit -qm "Cargo update" -- Cargo.lock
+          git push --force origin "$BRANCH"
+          gh workflow run ci.yml --ref "$BRANCH"
+          {
+            echo "\`cargo update\` with contracts and i18n at main, $(date -u +%F)."
+            echo
+            echo "The updater started CI on this branch; its checks show below."
+            echo
+            echo '```'
+            grep -E '^ *(Updating|Adding|Removing|Downgrading) [A-Za-z0-9_-]+ v' "$RUNNER_TEMP/update.log" | sed 's/^ *//' || true
+            echo '```'
+          } > "$RUNNER_TEMP/body.md"
+          if [ -n "$open" ]; then
+            gh pr edit "$open" --body-file "$RUNNER_TEMP/body.md"
+          elif ! gh pr create --base main --head "$BRANCH" --title "Cargo update" --body-file "$RUNNER_TEMP/body.md"; then
+            echo "::error::The branch is pushed and CI runs on it, but GitHub refused to open the pull request. Turn on \"Allow GitHub Actions to create and approve pull requests\" (organization and repository settings, Actions, General)."
+            exit 1
+          fi
