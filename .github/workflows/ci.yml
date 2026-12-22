@@ -6,12 +6,19 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main]
-  # The weekly cargo-update.yml starts this on its branch: a pull request it opens starts nothing itself.
+  # Everything once a week, whatever changed: what slipped between the parts `changes` knows, and
+  # the advisory database the audit reads, which moves without a commit here.
+  schedule:
+    - cron: "40 6 * * 1"
+  # Everything, by hand. The weekly cargo-update.yml starts this on its branch too: a pull request it
+  # opens starts nothing itself.
   workflow_dispatch:
 
-# Only the newest push to a pull request matters; the ones before it are cancelled.
+# Only the newest push to a pull request matters; the ones before it are cancelled. Per event, so the
+# weekly run never takes the place of a push to main that waits: that push's run would be cancelled,
+# and a cancelled run holds its deploy back.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -27,7 +34,82 @@ permissions:
   contents: read
 
 jobs:
+  # Which parts of the repository changed, so each job below runs only when its own part did.
+  #
+  # A pull request is compared with the commit it branched from. A push to main is compared with the
+  # newest commit of main whose push run passed, not only with the commit before it: a commit whose
+  # run failed or was cancelled is then checked again by the next one instead of slipping through
+  # behind it, as the deploys go by the newest commit's run. A change to anything shared (Cargo.toml,
+  # Cargo.lock, the toolchain, this workflow), to a file not named below, or on the same branch in
+  # contracts or i18n runs everything. So does a tag, the weekly run and a run started by hand.
+  changes:
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-24.04' || vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
+    permissions:
+      contents: read
+      actions: read # this workflow's earlier runs
+    outputs:
+      test: ${{ steps.parts.outputs.test }}
+      audit: ${{ steps.parts.outputs.audit }}
+    steps:
+      # Every commit and folder but no file's contents: all that `git diff --name-only` reads.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: .github
+      - id: parts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          TIP: ${{ github.event.pull_request.head.sha || github.sha }}
+          BRANCH: ${{ github.head_ref }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          declare -A run=([test]=false [audit]=false)
+          everything() {
+            echo "Everything runs: $1"
+            for p in "${!run[@]}"; do echo "$p=true"; done >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          case "$EVENT" in
+            pull_request)
+              for s in contracts i18n; do
+                if git ls-remote --exit-code --heads "https://github.com/chordia-fm/$s.git" "refs/heads/$BRANCH" >/dev/null 2>&1; then
+                  everything "$s has a branch $BRANCH too"
+                fi
+              done
+              since=$(git merge-base "$BASE" "$TIP") || everything "no commit in common with main" ;;
+            push)
+              [ "$GITHUB_REF_TYPE" = branch ] || everything "a tag"
+              { [ -n "${BEFORE//0/}" ] && git merge-base --is-ancestor "$BEFORE" "$TIP"; } || everything "a new or rewritten branch"
+              since=""
+              for sha in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=$GITHUB_REF_NAME&event=push&status=success&per_page=50" --jq '.workflow_runs[].head_sha'); do
+                if git merge-base --is-ancestor "$sha" "$TIP" 2>/dev/null; then since=$sha; break; fi
+              done
+              [ -n "$since" ] || everything "no earlier commit of $GITHUB_REF_NAME passed" ;;
+            *) everything "$EVENT" ;;
+          esac
+          changed=$(git diff --name-only --no-renames "$since" "$TIP") || everything "git diff failed"
+          echo "Changed since $since:"
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            echo "  $f"
+            case "$f" in
+              # linux-binary.yml: a pull request that changes it runs it by itself.
+              *.md|LICENSE|.env.example|.gitignore|Dockerfile|compose.yaml|deploy/*|config/*|.github/dependabot.yml|.github/workflows/cargo-update.yml|.github/workflows/linux-binary.yml) ;;
+              src/*|tests/*|migrations/*|assets/*|.cargo/*) run[test]=true ;;
+              deny.toml) run[audit]=true ;;
+              Cargo.toml|Cargo.lock|rust-toolchain.toml) run[test]=true; run[audit]=true ;;
+              *) everything "$f" ;;
+            esac
+          done <<< "$changed"
+          for p in "${!run[@]}"; do echo "$p=${run[$p]}"; done | tee -a "$GITHUB_OUTPUT"
+
   test:
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
     # A pull request from a fork runs on GitHub's own machines, which are free for a public repository.
     # The rest runs on our machines when the repository variable CI_RUNNER names them (they turn a fork's
     # jobs away by themselves), and on Blacksmith's without it.
@@ -87,7 +169,11 @@ jobs:
       - run: cargo test --all
         working-directory: library
 
+  # The dependencies' advisories, licences and sources: when Cargo.toml, Cargo.lock or deny.toml
+  # changed, and in the weekly run, as the advisory database moves without a commit here.
   audit:
+    needs: changes
+    if: needs.changes.outputs.audit == 'true'
     # 2vCPU on purpose: this job is one script/download, never four cores' worth of work.
     # Compile jobs stay at 4 — halving cores on parallel work doubles the time for the same
     # bill, so it would buy latency and nothing else.
