@@ -6,6 +6,8 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main]
+  # The weekly cargo-update.yml starts this on its branch: a pull request it opens starts nothing itself.
+  workflow_dispatch:
 
 # Only the newest push to a pull request matters; the ones before it are cancelled.
 concurrency:
