@@ -57,7 +57,8 @@ jobs:
           fetch-depth: 0
           filter: blob:none
           sparse-checkout: .github
-      - id: parts
+      - name: Which parts changed
+        id: parts
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
