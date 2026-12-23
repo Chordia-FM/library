@@ -16,15 +16,11 @@ use anyhow::Context;
 use axum_server::tls_rustls::RustlsConfig;
 use sha2::{Digest, Sha256};
 
-/// Install a process-wide rustls crypto provider (ring) once. Idempotent: a second call (or a
+/// Install a process-wide rustls crypto provider (aws-lc-rs) once. Idempotent: a second call (or a
 /// provider already installed by another crate) is a no-op. Must run before building any TLS
 /// config.
-///
-/// rustls 0.23.48 marks ring deprecated because it has no post-quantum key exchange. The classical one
-/// still works; moving to aws-lc-rs is a change of its own.
-#[allow(deprecated)]
 pub fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 /// SHA-256 (lowercase hex) of the **leaf** certificate in a PEM bundle - the value advertised to
@@ -58,6 +54,44 @@ pub async fn rustls_config(cert_path: &Path, key_path: &Path) -> anyhow::Result<
 mod tests {
     use super::*;
 
+    /// A client gets an answer over HTTPS from the listener `main` starts, and the certificate it was
+    /// shown is the one whose fingerprint the Hub is told.
+    #[tokio::test]
+    async fn the_https_listener_answers_with_the_advertised_certificate() {
+        install_crypto_provider();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (cert_path, key_path) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+        std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+        std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+
+        let config = rustls_config(&cert_path, &key_path).await.unwrap();
+        let handle = axum_server::Handle::<std::net::SocketAddr>::new();
+        let app = axum::Router::new().route("/health", axum::routing::get(|| async { "ok" }));
+        tokio::spawn(
+            axum_server::bind_rustls("127.0.0.1:0".parse().unwrap(), config)
+                .handle(handle.clone())
+                .serve(app.into_make_service()),
+        );
+        let port = handle.listening().await.expect("listening").port();
+
+        // Only this certificate is trusted, so an answer proves it was the one presented.
+        let trusted = reqwest::Certificate::from_pem(cert.cert.pem().as_bytes()).unwrap();
+        let answer = reqwest::Client::builder()
+            .tls_certs_only([trusted])
+            .build()
+            .unwrap()
+            .get(format!("https://localhost:{port}/health"))
+            .send()
+            .await
+            .expect("an HTTPS answer");
+        assert_eq!(answer.text().await.unwrap(), "ok");
+        assert_eq!(
+            leaf_fingerprint_from_pem(&cert_path).unwrap(),
+            hex::encode(Sha256::digest(cert.cert.der()))
+        );
+    }
+
     /// A generated self-signed cert yields a stable 64-char hex fingerprint that matches a direct
     /// SHA-256 of its DER, and the cert+key load into a rustls config.
     #[tokio::test]
@@ -69,7 +103,7 @@ mod tests {
         let cert_path = dir.join("cert.pem");
         let key_path = dir.join("key.pem");
         std::fs::write(&cert_path, cert.cert.pem()).unwrap();
-        std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
+        std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
 
         let fp = leaf_fingerprint_from_pem(&cert_path).unwrap();
         assert_eq!(fp.len(), 64, "SHA-256 hex is 64 chars");

@@ -18,8 +18,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::Context;
-use rand::distributions::Alphanumeric;
-use rand::Rng;
+use rand::distr::Alphanumeric;
+use rand::RngExt;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -111,7 +111,7 @@ async fn main() -> anyhow::Result<()> {
         );
     } else {
         // Not yet paired, so generate a one-time setup token and print the URL.
-        let token: String = rand::thread_rng()
+        let token: String = rand::rng()
             .sample_iter(&Alphanumeric)
             .take(32)
             .map(char::from)
