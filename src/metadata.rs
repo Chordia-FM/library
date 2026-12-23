@@ -10,6 +10,7 @@ use std::io::Read;
 use std::path::Path;
 
 use lofty::ape::ApeTag;
+use lofty::config::{ParseOptions, ParsingMode};
 use lofty::ogg::tag::VorbisComments;
 use lofty::picture::PictureType;
 use lofty::prelude::*;
@@ -18,8 +19,8 @@ use lofty::tag::{ItemKey, Tag, TagType};
 use sha2::{Digest, Sha256};
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
+use symphonia::core::meta::{MetadataOptions, StandardTagKey};
+use symphonia::core::probe::{Hint, ProbeResult};
 
 /// Embedded album art lifted from a file's tags, deduped by content hash.
 #[derive(Debug, Clone)]
@@ -82,11 +83,19 @@ pub struct ProbedTrack {
 
 /// Probe an audio file: extract tags, codec info, and compute the content hash.
 pub fn probe(path: &Path) -> anyhow::Result<ProbedTrack> {
-    // Tags (lofty).
-    let tagged = Probe::open(path)
-        .map_err(|e| anyhow::anyhow!("lofty open '{path:?}': {e}"))?
-        .read()
-        .map_err(|e| anyhow::anyhow!("lofty read '{path:?}': {e}"))?;
+    // Tags (lofty). A field it can't make sense of, like a date with the day first, fails the whole
+    // file. The second try leaves such a field out instead: the music is fine, and so are the others.
+    let read = |mode| {
+        Probe::open(path)
+            .map_err(|e| anyhow::anyhow!("lofty open '{path:?}': {e}"))?
+            .options(ParseOptions::new().parsing_mode(mode))
+            .read()
+            .map_err(|e| anyhow::anyhow!("lofty read '{path:?}': {e}"))
+    };
+    let (tagged, incomplete) = match read(ParseOptions::DEFAULT_PARSING_MODE) {
+        Ok(tagged) => (tagged, false),
+        Err(e) => (read(ParsingMode::Relaxed).map_err(|_| e)?, true),
+    };
 
     let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
     let title = tag
@@ -154,7 +163,7 @@ pub fn probe(path: &Path) -> anyhow::Result<ProbedTrack> {
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);
     }
-    let probed = symphonia::default::get_probe()
+    let mut probed = symphonia::default::get_probe()
         .format(
             &hint,
             mss,
@@ -162,6 +171,8 @@ pub fn probe(path: &Path) -> anyhow::Result<ProbedTrack> {
             &MetadataOptions::default(),
         )
         .map_err(|e| anyhow::anyhow!("symphonia probe '{path:?}': {e}"))?;
+
+    let year = year.or_else(|| incomplete.then(|| year_left_out(&mut probed)).flatten());
 
     let format = probed.format;
     let track = format
@@ -320,16 +331,35 @@ fn extract_cover(tag: &Tag) -> Option<CoverArt> {
     Some(CoverArt { data, mime, hash })
 }
 
-/// The release year. A `YEAR` of its own wins over the full date, and any date that starts with four
-/// digits will do: lofty's own `date()` prefers the other one and is stricter about the rest of it.
+/// The release year. A `YEAR` of its own wins over the full date, and any date with a year in it will
+/// do: lofty's own `date()` prefers the other one and is stricter about the rest of it.
 fn year_of(tag: &Tag) -> Option<u32> {
-    let date = tag
-        .get_string(ItemKey::Year)
-        .or_else(|| tag.get_string(ItemKey::RecordingDate))?;
-    let year = date.trim_start().get(..4)?;
-    year.bytes()
-        .all(|b| b.is_ascii_digit())
-        .then(|| year.parse().ok())?
+    tag.get_string(ItemKey::Year)
+        .or_else(|| tag.get_string(ItemKey::RecordingDate))
+        .and_then(year_in)
+}
+
+/// The year in a date: the four digits it starts with, or else the first four that stand by
+/// themselves, as in `17-05-2003`.
+fn year_in(date: &str) -> Option<u32> {
+    let digits = |s: &&str| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit());
+    date.trim_start()
+        .get(..4)
+        .filter(digits)
+        .or_else(|| date.split(|c: char| !c.is_ascii_digit()).find(digits))?
+        .parse()
+        .ok()
+}
+
+/// The year of an ID3 date that lofty left out. symphonia has it too, the way it was written.
+fn year_left_out(probed: &mut ProbeResult) -> Option<u32> {
+    let metadata = probed.metadata.get()?;
+    let tags = metadata.current()?.tags();
+    tags.iter()
+        // `TDAT` (`TDA` in the oldest tags) counts as a date as well, but it is a day and a month:
+        // 1705 is no year.
+        .filter(|t| t.std_key == Some(StandardTagKey::Date) && !t.key.starts_with("TDA"))
+        .find_map(|t| year_in(&t.value.to_string()))
 }
 
 /// A field lofty has no key for, by the name it has in the file. The generic [`Tag`] keeps those out
@@ -726,6 +756,67 @@ mod format_tests {
             let picture = (name != "tagged.ogg").then_some("image/png");
             assert_eq!(got.cover.map(|c| c.mime).as_deref(), picture, "{name}");
         });
+    }
+
+    /// A date is free text to whoever tags a file, and day first is how much of the world writes one.
+    #[test]
+    fn a_date_in_another_order_keeps_the_file_and_its_year() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dates = [
+            ("17-05-2003", Some(2003)),
+            ("05/17/2003", Some(2003)),
+            ("2003/05/17", Some(2003)),
+            ("17 V  2003", Some(2003)),
+            ("no idea :(", None),
+        ];
+        for (name, file) in [
+            ("day-first.mp3", TAGGED[0].1),
+            ("day-first.m4a", TAGGED[3].1),
+        ] {
+            let at = file
+                .windows(10)
+                .position(|w| w == b"2003-05-17")
+                .expect("the date in the sample");
+            for (date, year) in dates {
+                let mut bytes = file.to_vec();
+                bytes[at..at + date.len()].copy_from_slice(date.as_bytes());
+                let path = dir.path().join(name);
+                std::fs::write(&path, bytes).expect("write");
+                let got = probe(&path).unwrap_or_else(|e| panic!("{name} with {date}: {e}"));
+                assert_eq!(got.year, year, "{name} with {date}");
+                // The rest of the tag is as good as ever.
+                assert_eq!(got.title, "Título", "{name} with {date}");
+                assert_eq!(got.track_no, Some(3), "{name} with {date}");
+                assert!(got.cover.is_some(), "{name} with {date}");
+            }
+        }
+    }
+
+    /// ID3v2.3 keeps the year and the day apart: `TYER` is the year and `TDAT` is 1705 for the 17th
+    /// of May, which must not be taken for one.
+    #[test]
+    fn a_day_is_never_taken_for_the_year() {
+        let mp3 = TAGGED[0].1;
+        let size = mp3[6..10].iter().fold(0, |n, b| (n << 7) | usize::from(*b));
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (tyer, year) in [("17-05-2003", Some(2003)), ("no idea :(", None)] {
+            let mut frames = Vec::new();
+            for (id, text) in [("TDAT", "1705"), ("TYER", tyer), ("TIT2", "Old tag")] {
+                frames.extend_from_slice(id.as_bytes());
+                frames.extend_from_slice(&(text.len() as u32 + 1).to_be_bytes());
+                frames.extend_from_slice(&[0, 0, 0]);
+                frames.extend_from_slice(text.as_bytes());
+            }
+            let mut bytes = b"ID3\x03\0\0\0\0\0".to_vec();
+            bytes.push(frames.len() as u8);
+            bytes.extend_from_slice(&frames);
+            bytes.extend_from_slice(&mp3[10 + size..]);
+            let path = dir.path().join("old.mp3");
+            std::fs::write(&path, bytes).expect("write");
+            let got = probe(&path).unwrap_or_else(|e| panic!("{tyer}: {e}"));
+            assert_eq!(got.title, "Old tag", "{tyer}");
+            assert_eq!(got.year, year, "{tyer}");
+        }
     }
 
     #[test]
