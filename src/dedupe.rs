@@ -4,9 +4,11 @@
 //! it in higher quality), this keeps only the highest-quality copy in the catalog and moves the
 //! lower-quality file(s) into a recoverable `superseded/` folder under the data dir. It is
 //! deliberately conservative:
-//!   * Match only on high confidence. Copies are grouped by (library, album, disc, track, title)
-//!     on the normalized tags, so two genuinely different recordings (a remix, a live take, a
-//!     re-recording on a different album) are never merged.
+//!   * Match only on high confidence. Copies are grouped by library, album and recording (its
+//!     MusicBrainz or AcoustID id, else disc, track and title from the tags), so two genuinely
+//!     different recordings (a remix, a live take, a re-recording) are never merged.
+//!   * Never take a song off an album. The same recording on an album and on a best-of is one copy of
+//!     each, not a re-upload.
 //!   * Never destroy data. The loser is moved to `superseded/`, not deleted. If the move can't be
 //!     done safely the copy is left untouched and the catalog keeps both.
 //!   * Move before de-indexing. We only drop a copy from the index after its file has left the
@@ -55,6 +57,31 @@ struct CopyRow {
     /// Edition qualifier (NULL = standard). When a group spans editions, the surviving copy is reset
     /// to standard so a shared track doesn't keep a stray "Deluxe" tag after dedupe.
     edition: Option<String>,
+}
+
+/// What makes two copies the same track, or `None` for a copy that cannot be told apart safely.
+///
+/// The recording, most reliable first: its MusicBrainz id (stable across encodings), its AcoustID
+/// (pairs copies that fingerprinted alike, even when their track numbers or titles differ), then an
+/// exact match of the tags. Always within one album: an album and a best-of that share a recording
+/// each keep theirs.
+fn identity_key(r: &CopyRow) -> Option<String> {
+    let recording = if let Some(mbid) = r.recording_mbid.as_deref().filter(|s| !s.is_empty()) {
+        format!("mbid\u{1}{mbid}")
+    } else if let Some(aid) = r.acoustid.as_deref().filter(|a| !a.is_empty()) {
+        format!("aid\u{1}{aid}")
+    } else if !r.album_norm.is_empty() {
+        format!(
+            "tag\u{1}{}\u{1}{}\u{1}{}",
+            r.disc_no, r.track_no, r.title_norm
+        )
+    } else {
+        return None;
+    };
+    Some(format!(
+        "{}\u{1}{}\u{1}{recording}",
+        r.library_id, r.album_norm
+    ))
 }
 
 /// Comparable quality score: lossless beats lossy; then resolution (rate×depth×channels); then the
@@ -140,11 +167,8 @@ async fn dedupe_pass(state: &AppState) -> anyhow::Result<u32> {
     .fetch_all(&state.db)
     .await?;
 
-    // Group by a per-library identity key. AcoustID (when present) is definitive: it pairs the same
-    // recording across encodings even when tags differ (different track numbers, "feat" in titles,
-    // etc.). Without it, fall back to the conservative same-album+disc+track+title match (skipped
-    // when there's no album, to avoid grouping loose singles). Within a group, collapse to one entry
-    // per content_hash (a hash may have multiple paths) and track each copy's best quality and paths.
+    // Group by [`identity_key`]. Within a group, collapse to one entry per content_hash (a hash may
+    // have multiple paths) and track each copy's best quality and paths.
     struct Entry {
         rank: (i64, i64, i64),
         paths: Vec<String>,
@@ -154,19 +178,7 @@ async fn dedupe_pass(state: &AppState) -> anyhow::Result<u32> {
     let mut group_has_standard: HashMap<String, bool> = HashMap::new();
 
     for r in rows {
-        // Identity key, most-reliable first: MusicBrainz recording id (stable across encodings),
-        // then AcoustID id (pairs copies that fingerprinted alike), then a conservative exact tag
-        // match. A copy with none of these can't be grouped safely, so it's left alone.
-        let key = if let Some(mbid) = r.recording_mbid.as_deref().filter(|s| !s.is_empty()) {
-            format!("{}\u{1}mbid\u{1}{mbid}", r.library_id)
-        } else if let Some(aid) = r.acoustid.as_deref().filter(|a| !a.is_empty()) {
-            format!("{}\u{1}aid\u{1}{aid}", r.library_id)
-        } else if !r.album_norm.is_empty() {
-            format!(
-                "{}\u{1}tag\u{1}{}\u{1}{}\u{1}{}\u{1}{}",
-                r.library_id, r.album_norm, r.disc_no, r.track_no, r.title_norm
-            )
-        } else {
+        let Some(key) = identity_key(&r) else {
             continue;
         };
         let size = tokio::fs::metadata(&r.path)
@@ -298,5 +310,73 @@ mod tests {
         let b320 = quality_rank(false, 44_100, 16, 2, 9_600_000);
         let b256 = quality_rank(false, 44_100, 16, 2, 7_700_000);
         assert!(b320 > b256);
+    }
+    /// Once tracks are identified, an album and a best-of share recording ids. Both keep the song;
+    /// only the lesser copy of it on the same album goes.
+    #[tokio::test]
+    async fn a_song_on_two_albums_stays_on_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(&Config::embedded(dir.path().to_path_buf()))
+            .await
+            .unwrap();
+        let run = async |sql: &'static str, binds: &[&str]| {
+            let query = binds.iter().fold(sqlx::query(sql), |q, b| q.bind(*b));
+            query.execute(&state.db).await.unwrap();
+        };
+        run(
+            "INSERT INTO libraries (id, name, path) VALUES ('lib', 'Music', '/music')",
+            &[],
+        )
+        .await;
+        run(
+            "INSERT INTO artists (id, name, name_normalized) VALUES ('ar', 'Mac', 'mac')",
+            &[],
+        )
+        .await;
+        run(
+            "INSERT INTO albums (id, title, title_normalized, artist_id) VALUES \
+                 ('album', 'Faces', 'faces', 'ar'), ('best', 'Best Of', 'best of', 'ar')",
+            &[],
+        )
+        .await;
+        for (id, album, track_no, lossless) in [
+            ("the-album-flac", "album", "3", "1"),
+            ("the-album-mp3", "album", "3", "0"),
+            ("the-best-of-flac", "best", "9", "1"),
+        ] {
+            let file = dir.path().join("music").join(id);
+            std::fs::write(&file, id).unwrap();
+            run(
+                "INSERT INTO files (content_hash, codec, sample_rate_hz, bit_depth, channels, \
+                     lossless, duration_ms) VALUES (?, 'x', 44100, 16, 2, ?, 1000)",
+                &[id, lossless],
+            )
+            .await;
+            run(
+                "INSERT INTO tracks (id, content_hash, title, title_norm, duration_ms, artist_id, \
+                     album_id, track_no, disc_no, acoustid, recording_mbid) \
+                 VALUES (?1, ?1, 'Diablo', 'diablo', 1000, 'ar', ?2, ?3, 1, 'acid', 'recording')",
+                &[id, album, track_no],
+            )
+            .await;
+            run(
+                "INSERT INTO file_paths (id, content_hash, library_id, path) \
+                     VALUES (?1, ?1, 'lib', ?2)",
+                &[id, &file.to_string_lossy()],
+            )
+            .await;
+            run(
+                "INSERT INTO library_tracks (library_id, track_id) VALUES ('lib', ?)",
+                &[id],
+            )
+            .await;
+        }
+
+        assert_eq!(dedupe_pass(&state).await.unwrap(), 1);
+        let left: Vec<String> = sqlx::query_scalar("SELECT id FROM tracks ORDER BY id")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(left, ["the-album-flac", "the-best-of-flac"]);
     }
 }
