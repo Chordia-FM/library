@@ -9,10 +9,12 @@
 use std::io::Read;
 use std::path::Path;
 
+use lofty::ape::ApeTag;
+use lofty::ogg::tag::VorbisComments;
 use lofty::picture::PictureType;
 use lofty::prelude::*;
 use lofty::probe::Probe;
-use lofty::tag::{ItemKey, Tag};
+use lofty::tag::{ItemKey, Tag, TagType};
 use sha2::{Digest, Sha256};
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
@@ -95,7 +97,7 @@ pub fn probe(path: &Path) -> anyhow::Result<ProbedTrack> {
     // accessor, then to a placeholder.
     let artist = tag
         .map(|t| {
-            t.get_strings(&ItemKey::TrackArtist)
+            t.get_strings(ItemKey::TrackArtist)
                 .collect::<Vec<_>>()
                 .join("; ")
         })
@@ -103,40 +105,42 @@ pub fn probe(path: &Path) -> anyhow::Result<ProbedTrack> {
         .or_else(|| tag.and_then(|t| t.artist().map(|v| v.to_string())))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Unknown Artist".to_string());
-    let album_artist = tag.and_then(|t| t.get_string(&ItemKey::AlbumArtist).map(String::from));
+    let album_artist = tag.and_then(|t| t.get_string(ItemKey::AlbumArtist).map(String::from));
     let album = tag.and_then(|t| t.album().map(|v| v.to_string()));
-    let year = tag.and_then(|t| t.year());
+    let year = tag.and_then(year_of);
     let genre = tag.and_then(|t| t.genre().map(|v| v.to_string()));
     let track_no = tag.and_then(|t| t.track());
     let disc_no = tag.and_then(|t| t.disk());
     let total_tracks = tag.and_then(|t| t.track_total());
     let total_discs = tag.and_then(|t| t.disk_total());
 
-    let str_tag = |key: &ItemKey| tag.and_then(|t| t.get_string(key).map(String::from));
-    let composer = str_tag(&ItemKey::Composer);
-    let comment = str_tag(&ItemKey::Comment);
-    let isrc = str_tag(&ItemKey::Isrc);
-    let label = str_tag(&ItemKey::Label);
-    let lyrics = str_tag(&ItemKey::Lyrics);
-    let bpm = str_tag(&ItemKey::Bpm)
+    let str_tag = |key: ItemKey| tag.and_then(|t| t.get_string(key).map(String::from));
+    let composer = str_tag(ItemKey::Composer);
+    let comment = str_tag(ItemKey::Comment);
+    let isrc = str_tag(ItemKey::Isrc);
+    // ID3v2 has one frame for both, which lofty hands out as the publisher, and some FLACs only name
+    // a publisher.
+    let label = str_tag(ItemKey::Label).or_else(|| str_tag(ItemKey::Publisher));
+    let lyrics = str_tag(ItemKey::Lyrics);
+    let bpm = str_tag(ItemKey::Bpm)
         .and_then(|v| v.parse::<f64>().ok())
         .map(|v| v.round() as u32);
-    let compilation = str_tag(&ItemKey::FlagCompilation)
+    let compilation = str_tag(ItemKey::FlagCompilation)
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     // iTunes/ID3 advisory rating: "1" = explicit, "2" = clean, "0"/absent = unrated. lofty maps
     // the ID3v2 `ITUNESADVISORY` frame and MP4 `rtng` atom to `ParentalAdvisory`, but has no
-    // Vorbis-comment mapping, so fall back to the raw `ITUNESADVISORY` key for FLAC/OGG.
-    let advisory = str_tag(&ItemKey::ParentalAdvisory)
-        .or_else(|| str_tag(&ItemKey::Unknown("ITUNESADVISORY".to_string())))
+    // Vorbis-comment mapping, so fall back to the raw `ITUNESADVISORY` key for FLAC/OGG (and APE).
+    let advisory = str_tag(ItemKey::ParentalAdvisory)
+        .or_else(|| tag.and_then(|t| unmapped(t, "ITUNESADVISORY")))
         .and_then(|v| match v.trim() {
             "1" => Some("explicit".to_string()),
             "2" => Some("clean".to_string()),
             _ => None,
         });
-    let recording_mbid = str_tag(&ItemKey::MusicBrainzRecordingId);
-    let release_mbid = str_tag(&ItemKey::MusicBrainzReleaseId);
-    let mb_artist_id = str_tag(&ItemKey::MusicBrainzArtistId);
+    let recording_mbid = str_tag(ItemKey::MusicBrainzRecordingId);
+    let release_mbid = str_tag(ItemKey::MusicBrainzReleaseId);
+    let mb_artist_id = str_tag(ItemKey::MusicBrainzArtistId);
     // Embedded art first, then the folder's own image. Files that arrive from a downloader routinely
     // carry no embedded picture and a `cover.jpg` beside them instead — without this the track looks
     // artless, and the Hub goes off to fetch from fanart.tv something that was already sitting on
@@ -314,6 +318,30 @@ fn extract_cover(tag: &Tag) -> Option<CoverArt> {
         .unwrap_or_else(|| "image/jpeg".to_string());
     let hash = hex::encode(Sha256::digest(&data));
     Some(CoverArt { data, mime, hash })
+}
+
+/// The release year. A `YEAR` of its own wins over the full date, and any date that starts with four
+/// digits will do: lofty's own `date()` prefers the other one and is stricter about the rest of it.
+fn year_of(tag: &Tag) -> Option<u32> {
+    let date = tag
+        .get_string(ItemKey::Year)
+        .or_else(|| tag.get_string(ItemKey::RecordingDate))?;
+    let year = date.trim_start().get(..4)?;
+    year.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| year.parse().ok())?
+}
+
+/// A field lofty has no key for, by the name it has in the file. The generic [`Tag`] keeps those out
+/// of reach, so this goes through the format's own type.
+fn unmapped(tag: &Tag, key: &str) -> Option<String> {
+    match tag.tag_type() {
+        TagType::VorbisComments => VorbisComments::from(tag.clone()).get(key).map(String::from),
+        TagType::Ape => ApeTag::from(tag.clone())
+            .get(key)
+            .and_then(|item| item.value().text().map(String::from)),
+        _ => None,
+    }
 }
 
 fn stem(path: &Path) -> String {
@@ -644,6 +672,97 @@ mod canonical_tag_tests {
         write_canonical_tags(&path, &CanonicalTags::default()).expect("no-op");
         assert_eq!(probe(&path).expect("probe after").content_hash, before);
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+
+    /// One 0.3 second silent file per kind of tag (ID3v2, Vorbis comments in FLAC and Ogg, MP4), all
+    /// tagged alike by ffmpeg. What a tag is called inside the file differs per format, and so does
+    /// what a new version of lofty changes about it.
+    const TAGGED: [(&str, &[u8]); 4] = [
+        ("tagged.mp3", include_bytes!("testdata/tagged.mp3")),
+        ("tagged.flac", include_bytes!("testdata/tagged.flac")),
+        ("tagged.ogg", include_bytes!("testdata/tagged.ogg")),
+        ("tagged.m4a", include_bytes!("testdata/tagged.m4a")),
+    ];
+
+    fn each(check: impl Fn(&str, &Path)) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, bytes) in TAGGED {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).expect("write");
+            check(name, &path);
+        }
+    }
+
+    #[test]
+    fn every_format_reads_the_same_tags() {
+        each(|name, path| {
+            let got = probe(path).expect(name);
+            assert_eq!(got.title, "Título", "{name}");
+            assert_eq!(got.artist, "ArtistA;ArtistB", "{name}");
+            assert_eq!(got.album.as_deref(), Some("The_Album"), "{name}");
+            assert_eq!(got.album_artist.as_deref(), Some("Various"), "{name}");
+            assert_eq!(got.genre.as_deref(), Some("Rock"), "{name}");
+            assert_eq!(got.composer.as_deref(), Some("Comp"), "{name}");
+            // Written as "3/12" and "1/2".
+            assert_eq!(
+                (got.track_no, got.total_tracks, got.disc_no, got.total_discs),
+                (Some(3), Some(12), Some(1), Some(2)),
+                "{name}"
+            );
+            assert!(got.compilation, "{name}");
+            // The FLAC also has a YEAR of 1999, which wins over its DATE of 2003-05-17.
+            let year = if name == "tagged.flac" { 1999 } else { 2003 };
+            assert_eq!(got.year, Some(year), "{name}");
+            // ffmpeg writes no publisher or advisory into an MP4, and no picture into an Ogg.
+            let label = (name != "tagged.m4a").then_some("Label");
+            assert_eq!(got.label.as_deref(), label, "{name}");
+            let explicit = (name != "tagged.m4a").then_some("explicit");
+            assert_eq!(got.advisory.as_deref(), explicit, "{name}");
+            let picture = (name != "tagged.ogg").then_some("image/png");
+            assert_eq!(got.cover.map(|c| c.mime).as_deref(), picture, "{name}");
+        });
+    }
+
+    #[test]
+    fn written_tags_come_back_and_the_rest_stays() {
+        each(|name, path| {
+            write_canonical_tags(
+                path,
+                &CanonicalTags {
+                    title: Some("New title"),
+                    track_no: Some(7),
+                    isrc: Some("GBAYE0601498"),
+                    recording_mbid: Some("eeb02927-7e25-47d4-b142-287c38e0241c"),
+                    release_mbid: Some("0c2ff228-c00c-4c17-bd57-4536a5201ac4"),
+                    ..Default::default()
+                },
+            )
+            .expect(name);
+            let got = probe(path).expect(name);
+            assert_eq!(got.title, "New title", "{name}");
+            assert_eq!(got.track_no, Some(7), "{name}");
+            assert_eq!(got.isrc.as_deref(), Some("GBAYE0601498"), "{name}");
+            assert_eq!(
+                got.recording_mbid.as_deref(),
+                Some("eeb02927-7e25-47d4-b142-287c38e0241c"),
+                "{name}"
+            );
+            assert_eq!(
+                got.release_mbid.as_deref(),
+                Some("0c2ff228-c00c-4c17-bd57-4536a5201ac4"),
+                "{name}"
+            );
+            // Not asked for, so left as they were: the advisory is the one lofty has no key for.
+            assert_eq!(got.album.as_deref(), Some("The_Album"), "{name}");
+            let explicit = (name != "tagged.m4a").then_some("explicit");
+            assert_eq!(got.advisory.as_deref(), explicit, "{name}");
+            assert_eq!(got.cover.is_some(), name != "tagged.ogg", "{name}");
+        });
     }
 }
 

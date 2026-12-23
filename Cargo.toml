@@ -45,7 +45,7 @@ thiserror = "2"
 anyhow = "1"
 
 # Metadata + fingerprinting
-lofty = "0.21"
+lofty = "0.26"
 symphonia = { version = "0.5", features = ["all"] }
 sha2 = "0.11"
 hex = "0.4"
