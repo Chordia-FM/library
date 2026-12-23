@@ -185,6 +185,7 @@ fn spawn_ticker(identity: Arc<Identity>) -> tokio::task::JoinHandle<()> {
             crate::discord::theme::tick(&identity).await;
             // Rotating statuses and live counts advance here; unchanged text is not resent.
             presence::update(&identity).await;
+            identity.save_unsaved().await;
         }
     })
 }
@@ -332,6 +333,17 @@ async fn rejoin_always_on(identity: &Arc<Identity>) {
     }
 }
 
+/// What the registered command set is recognised by at the next start.
+///
+/// Hashed as a [`serde_json::Value`], which sorts the keys: serenity keeps the translations in hash
+/// maps, and those come out in another order every time the list is built.
+fn commands_hash(commands: &[poise::Command<Data, Error>]) -> String {
+    let builders = poise::builtins::create_application_commands(commands);
+    serde_json::to_value(&builders)
+        .map(|list| hex::encode(Sha256::digest(list.to_string())))
+        .unwrap_or_default()
+}
+
 /// Register slash commands — globally, once, only when the command set changed since the last
 /// registration (Discord rate-limits this and global commands take up to an hour to propagate); or
 /// per guild on every boot when `command_guilds` is set for development.
@@ -341,10 +353,7 @@ async fn register_commands(
     framework: &poise::Framework<Data, Error>,
 ) {
     let commands = &framework.options().commands;
-    let builders = poise::builtins::create_application_commands(commands);
-    let hash = serde_json::to_vec(&builders)
-        .map(|bytes| hex::encode(Sha256::digest(bytes)))
-        .unwrap_or_default();
+    let hash = commands_hash(commands);
 
     if !identity.command_guilds.is_empty() {
         for g in &identity.command_guilds {
@@ -467,5 +476,20 @@ mod tests {
         assert!(!INTENTS.contains(GatewayIntents::GUILD_MEMBERS));
         assert!(!INTENTS.contains(GatewayIntents::GUILD_PRESENCES));
         assert!(INTENTS.contains(GatewayIntents::GUILD_VOICE_STATES));
+    }
+
+    /// Every start builds the list anew and compares it with the hash the last start left behind. A
+    /// hash that moves by itself registers every command again at each start.
+    #[test]
+    fn the_same_commands_always_have_the_same_hash() {
+        use crate::discord::commands::{all, localized};
+
+        let first = commands_hash(&localized(all()));
+        for _ in 0..5 {
+            assert_eq!(commands_hash(&localized(all())), first);
+        }
+        // And a changed list is still noticed: a translation, or a command less.
+        assert_ne!(commands_hash(&all()), first);
+        assert_ne!(commands_hash(&localized(all())[1..]), first);
     }
 }
