@@ -185,6 +185,7 @@ fn spawn_ticker(identity: Arc<Identity>) -> tokio::task::JoinHandle<()> {
             crate::discord::theme::tick(&identity).await;
             // Rotating statuses and live counts advance here; unchanged text is not resent.
             presence::update(&identity).await;
+            identity.save_unsaved().await;
         }
     })
 }

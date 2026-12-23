@@ -10,6 +10,7 @@
 //! async context.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -70,6 +71,8 @@ pub struct Identity {
     profile: RwLock<Option<Profile>>,
     status: RwLock<Status>,
     settings: RwLock<BotSettings>,
+    /// The last save failed, so what is in the database is older than `settings`.
+    unsaved: AtomicBool,
     http: RwLock<Option<Arc<Http>>>,
     cache: RwLock<Option<Arc<Cache>>>,
     songbird: RwLock<Option<Arc<Songbird>>>,
@@ -150,6 +153,7 @@ impl Identity {
             profile: RwLock::new(None),
             status: RwLock::new(Status::Starting),
             settings: RwLock::new(BotSettings::defaults("")),
+            unsaved: AtomicBool::new(false),
             http: RwLock::new(None),
             cache: RwLock::new(None),
             songbird: RwLock::new(None),
@@ -376,13 +380,27 @@ impl Identity {
         }
     }
 
+    /// Write the settings to the database. What fails here, [`Identity::save_unsaved`] makes up for.
     pub async fn save_settings(&self) {
         let s = self.settings();
         if s.app_id.is_empty() {
             return;
         }
-        if let Err(e) = settings::save_bot(&self.state.db, &s).await {
-            tracing::warn!(error = %e, "saving bot settings");
+        let saved = settings::save_bot(&self.state.db, &s).await;
+        self.unsaved.store(saved.is_err(), Ordering::Relaxed);
+        if let Err(e) = saved {
+            tracing::warn!(bot = self.index, error = %e, "saving bot settings; trying again soon");
+        }
+    }
+
+    /// Save the settings again if the last try failed.
+    ///
+    /// The library is at its busiest while it starts, which is when the bots save what they have just
+    /// done: three of them once waited for the database in vain, and a registration that is not
+    /// written down is done all over again at the next start.
+    pub async fn save_unsaved(&self) {
+        if self.unsaved.load(Ordering::Relaxed) {
+            self.save_settings().await;
         }
     }
 
@@ -614,5 +632,58 @@ mod tests {
             Identity::invite_url(42),
             "https://discord.com/oauth2/authorize?client_id=42&scope=bot%20applications.commands&permissions=0"
         );
+    }
+    /// A save that ran into a busy database is made up for later, and only then.
+    #[tokio::test]
+    async fn settings_that_could_not_be_saved_are_saved_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::Config::embedded(dir.path().to_path_buf());
+        let mut state = AppState::new(&config).await.unwrap();
+        // The same database, without the fifteen seconds of patience.
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(dir.path().join("library.sqlite"))
+            .busy_timeout(Duration::from_millis(20));
+        let busy = std::mem::replace(
+            &mut state.db,
+            sqlx::SqlitePool::connect_with(options).await.unwrap(),
+        );
+        let db = state.db.clone();
+        let identity = Identity::new(
+            0,
+            String::new(),
+            state,
+            Scheduler::default(),
+            CancellationToken::new(),
+            Vec::new(),
+        );
+        let mut settings = BotSettings::defaults("42");
+        settings.commands_hash = Some("registered".into());
+        identity.set_settings(settings);
+        let saved = async || {
+            settings::load_bot(&db, "42")
+                .await
+                .unwrap()
+                .commands_hash
+                .as_deref()
+                == Some("registered")
+        };
+
+        // Someone else is writing.
+        let writing = busy.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        identity.save_settings().await;
+        identity.save_unsaved().await;
+        assert!(!saved().await);
+
+        writing.rollback().await.unwrap();
+        identity.save_unsaved().await;
+        assert!(saved().await);
+
+        // Nothing is left to save, so the next beat leaves the database alone.
+        sqlx::query("DELETE FROM discord_bot_settings")
+            .execute(&db)
+            .await
+            .unwrap();
+        identity.save_unsaved().await;
+        assert!(!saved().await);
     }
 }
