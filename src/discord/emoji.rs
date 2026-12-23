@@ -449,7 +449,11 @@ pub fn render_png(icon: Icon, hex: &str) -> anyhow::Result<Vec<u8>> {
 fn render_pixmap(icon: Icon, hex: &str) -> anyhow::Result<resvg::tiny_skia::Pixmap> {
     let hex = normalize_hex(hex).ok_or_else(|| anyhow::anyhow!("bad colour {hex:?}"))?;
     let svg = icon.svg(&hex);
-    let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default())?;
+    let tree = resvg::usvg::Tree::from_str(
+        &svg,
+        &resvg::usvg::Options::default(),
+        &resvg::usvg::Resolvers::default(),
+    )?;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(SIZE, SIZE)
         .ok_or_else(|| anyhow::anyhow!("pixmap allocation failed"))?;
     let scale = SIZE as f32 / tree.size().width().max(1.0);

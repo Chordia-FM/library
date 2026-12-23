@@ -99,7 +99,7 @@ poise = { version = "0.6.2", default-features = false, features = ["cache", "han
 songbird = { version = "0.6.0", optional = true }
 # Now-playing cards: an SVG template rendered to PNG. `text` shapes titles with the bundled font,
 # `system-fonts` adds CJK/emoji fallback where the host has them, `raster-images` decodes the album art.
-resvg = { version = "0.48.1", default-features = false, features = [
+resvg = { version = "0.51", default-features = false, features = [
     "text",
     "system-fonts",
     "raster-images",

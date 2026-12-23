@@ -44,7 +44,11 @@ fn polar(r: f64, deg: f64) -> (f64, f64) {
 /// Render the mark in `hex` as a 512 px PNG.
 pub fn render_png(hex: &str) -> anyhow::Result<Vec<u8>> {
     let hex = normalize_hex(hex).ok_or_else(|| anyhow::anyhow!("bad colour {hex:?}"))?;
-    let tree = resvg::usvg::Tree::from_str(&mark_svg(&hex), &resvg::usvg::Options::default())?;
+    let tree = resvg::usvg::Tree::from_str(
+        &mark_svg(&hex),
+        &resvg::usvg::Options::default(),
+        &resvg::usvg::Resolvers::default(),
+    )?;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(SIZE, SIZE)
         .ok_or_else(|| anyhow::anyhow!("pixmap allocation failed"))?;
     let scale = SIZE as f32 / 64.0;

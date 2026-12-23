@@ -429,13 +429,14 @@ const OFF_HEX: &str = "#8a8f98";
 
 /// The fonts the picture's labels are set in: the bundled Manrope (the web client's face), with
 /// whatever the host has for anything it lacks.
-static FONTS: std::sync::LazyLock<Arc<resvg::usvg::fontdb::Database>> =
-    std::sync::LazyLock::new(|| {
+static FONTS: std::sync::LazyLock<resvg::usvg::FontdbResolver> = std::sync::LazyLock::new(|| {
+    resvg::usvg::FontdbResolver::new(|| {
         let mut db = resvg::usvg::fontdb::Database::new();
         db.load_font_data(include_bytes!("../../assets/fonts/Manrope.ttf").to_vec());
         db.load_system_fonts();
-        Arc::new(db)
-    });
+        db
+    })
+});
 
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -532,11 +533,15 @@ pub fn svg(cfg: &EqConfig, accent_hex: &str) -> String {
 /// The curve as a PNG, for a media gallery.
 pub fn picture(cfg: &EqConfig, accent_hex: &str) -> anyhow::Result<Vec<u8>> {
     let options = resvg::usvg::Options {
-        fontdb: FONTS.clone(),
         font_family: "Manrope".to_string(),
         ..Default::default()
     };
-    let tree = resvg::usvg::Tree::from_str(&svg(cfg, accent_hex), &options)?;
+    // Without a font of its own the text is left out of the picture, not drawn in another one.
+    let resolvers = resvg::usvg::Resolvers {
+        font: &*FONTS,
+        ..Default::default()
+    };
+    let tree = resvg::usvg::Tree::from_str(&svg(cfg, accent_hex), &options, &resolvers)?;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(W as u32, H as u32)
         .ok_or_else(|| anyhow::anyhow!("pixmap allocation failed"))?;
     resvg::render(
@@ -607,6 +612,28 @@ mod tests {
         custom.enabled = false;
         assert_eq!(label(&custom), "off");
         assert!(!active(&custom));
+    }
+
+    /// Text without a font is left out of a picture and nothing says so.
+    #[test]
+    fn the_picture_has_its_title_and_labels() {
+        let png = picture(&default_config(), "#ff0000").unwrap();
+        let drawn = resvg::tiny_skia::Pixmap::decode_png(&png).unwrap();
+        let white_in = |xs: std::ops::Range<u32>, ys: std::ops::Range<u32>| {
+            xs.flat_map(|x| ys.clone().map(move |y| (x, y)))
+                .any(|(x, y)| {
+                    drawn
+                        .pixel(x, y)
+                        .is_some_and(|p| p.red().min(p.blue()) > 120)
+                })
+        };
+        assert!(white_in(64..200, 15..40), "the title");
+        assert!(white_in(20..60, 60..320), "the dB marks");
+        assert!(white_in(64..870, 325..350), "the band names");
+        assert!(
+            !white_in(250..700, 15..40),
+            "nothing between title and preamp"
+        );
     }
 
     #[test]
