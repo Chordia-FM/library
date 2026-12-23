@@ -16,8 +16,8 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
-use rand::distributions::Alphanumeric;
-use rand::Rng;
+use rand::distr::Alphanumeric;
+use rand::RngExt;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -79,7 +79,7 @@ async fn claim(
         .map_err(|e| AppError::BadGateway(e.to_string()))?;
 
     // Generate a management token for this library server.
-    let management_token: String = rand::thread_rng()
+    let management_token: String = rand::rng()
         .sample_iter(&Alphanumeric)
         .take(48)
         .map(char::from)

@@ -1687,8 +1687,8 @@ impl GuildPlayer {
             }
         }
         if s.shuffle && s.queue.len() > 1 {
-            use rand::Rng;
-            let i = rand::thread_rng().gen_range(0..s.queue.len());
+            use rand::RngExt;
+            let i = rand::rng().random_range(0..s.queue.len());
             s.queue.remove(i)
         } else {
             s.queue.pop_front()
@@ -2150,8 +2150,8 @@ impl GuildPlayer {
             } else if let Some(o) = &s.next_override {
                 Some(o.clone())
             } else if s.shuffle && s.queue.len() > 1 {
-                use rand::Rng;
-                let i = rand::thread_rng().gen_range(0..s.queue.len());
+                use rand::RngExt;
+                let i = rand::rng().random_range(0..s.queue.len());
                 s.queue.get(i).cloned()
             } else {
                 s.queue.front().cloned()

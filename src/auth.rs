@@ -156,10 +156,10 @@ pub struct LocalSession {
 impl LocalSession {
     /// A fresh 256-bit secret. Not derived from anything, not persisted, not recoverable.
     pub fn generate() -> Arc<Self> {
-        use rand::distributions::Alphanumeric;
-        use rand::Rng;
+        use rand::distr::Alphanumeric;
+        use rand::RngExt;
         Arc::new(Self {
-            token: rand::thread_rng()
+            token: rand::rng()
                 .sample_iter(&Alphanumeric)
                 .take(43)
                 .map(char::from)

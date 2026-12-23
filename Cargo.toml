@@ -47,19 +47,19 @@ anyhow = "1"
 # Metadata + fingerprinting
 lofty = "0.21"
 symphonia = { version = "0.5", features = ["all"] }
-sha2 = "0.10"
+sha2 = "0.11"
 hex = "0.4"
 
 # Filesystem watching
-notify = "6"
+notify = "9"
 
 # Random token generation
-rand = "0.8"
+rand = "0.10"
 
 # Capability-token validation (same crate + feature flags as backend)
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 ed25519-dalek = "3"
-base64 = "0.22"
+base64 = "0.23"
 
 # Streaming
 tokio-util = { version = "0.7", features = ["io"] }
@@ -71,8 +71,8 @@ futures-core = "0.3"
 # Transcoding (lower tiers) shells out to `ffmpeg` via tokio::process - no crate dep.
 
 # Native TLS termination + leaf-cert fingerprint advertisement (the directory pinning model).
-axum-server = { version = "0.7", features = ["tls-rustls"] }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+axum-server = { version = "0.9", features = ["tls-rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 rustls-pemfile = "2"
 
 # Discord music bot (feature `discord`, on by default). The desktop app embeds this crate with
@@ -111,7 +111,7 @@ discord = ["dep:serenity", "dep:poise", "dep:songbird", "dep:resvg", "dep:chordi
 
 [dev-dependencies]
 # Generate self-signed certs in tests (no external openssl needed).
-rcgen = "0.13"
+rcgen = "0.14"
 # Integration tests migrate a real SQLite file: `sqlx::migrate!` needs a path, and an in-memory
 # pool would give every connection its own blank database.
 tempfile = "3"
