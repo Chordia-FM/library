@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use serenity::all::AutocompleteChoice;
+use serenity::all::{AutocompleteChoice, CreateAutocompleteResponse};
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
@@ -232,32 +232,37 @@ async fn resolve_artist(db: &SqlitePool, id: &str) -> AppResult<Resolved> {
     })
 }
 
+/// How many suggestions Discord takes. It refuses a longer list whole.
+const CHOICES_MAX: usize = 25;
+
+/// The list Discord shows under the field.
+fn offer(mut choices: Vec<AutocompleteChoice>) -> CreateAutocompleteResponse {
+    choices.truncate(CHOICES_MAX);
+    CreateAutocompleteResponse::new().set_choices(choices)
+}
+
 /// Autocomplete for `/play`: tracks, albums and artists, labelled by kind, valued by prefixed id.
-async fn autocomplete_query(ctx: Context<'_>, partial: &str) -> Vec<AutocompleteChoice> {
-    autocomplete_kinds(
-        ctx,
-        partial,
-        &[HitKind::Track, HitKind::Album, HitKind::Artist],
-    )
-    .await
+async fn autocomplete_query(ctx: Context<'_>, partial: &str) -> CreateAutocompleteResponse {
+    let kinds = [HitKind::Track, HitKind::Album, HitKind::Artist];
+    offer(autocomplete_kinds(ctx, partial, &kinds).await)
 }
 
-async fn autocomplete_album(ctx: Context<'_>, partial: &str) -> Vec<AutocompleteChoice> {
-    autocomplete_kinds(ctx, partial, &[HitKind::Album]).await
+async fn autocomplete_album(ctx: Context<'_>, partial: &str) -> CreateAutocompleteResponse {
+    offer(autocomplete_kinds(ctx, partial, &[HitKind::Album]).await)
 }
 
-async fn autocomplete_artist(ctx: Context<'_>, partial: &str) -> Vec<AutocompleteChoice> {
-    autocomplete_kinds(ctx, partial, &[HitKind::Artist]).await
+async fn autocomplete_artist(ctx: Context<'_>, partial: &str) -> CreateAutocompleteResponse {
+    offer(autocomplete_kinds(ctx, partial, &[HitKind::Artist]).await)
 }
 
 /// Autocomplete for `/playlist`: the Hub's playlists the asker may queue, by name, their own
 /// first; with nothing typed, their own and the newest public ones.
-async fn autocomplete_playlist(ctx: Context<'_>, partial: &str) -> Vec<AutocompleteChoice> {
+async fn autocomplete_playlist(ctx: Context<'_>, partial: &str) -> CreateAutocompleteResponse {
     if !super::serves(ctx) {
-        return Vec::new();
+        return offer(Vec::new());
     }
-    hub::search_playlists(&ctx.data().state, partial, ctx.author().id.get())
-        .await
+    let playlists = hub::search_playlists(&ctx.data().state, partial, ctx.author().id.get()).await;
+    let choices = playlists
         .into_iter()
         .map(|p| {
             let whose = if p.owned {
@@ -272,7 +277,8 @@ async fn autocomplete_playlist(ctx: Context<'_>, partial: &str) -> Vec<Autocompl
             );
             AutocompleteChoice::new(fmt::ellipsize(&label, 100), format!("pl:{}", p.id))
         })
-        .collect()
+        .collect();
+    offer(choices)
 }
 
 async fn autocomplete_kinds(
@@ -490,4 +496,21 @@ pub async fn search(
         ),
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_suggestion_list_never_outgrows_what_discord_takes() {
+        let choices = (0..30)
+            .map(|n| AutocompleteChoice::new(format!("Track {n}"), format!("t:{n}")))
+            .collect();
+        let sent = serde_json::to_value(offer(choices)).unwrap();
+        let sent = sent["choices"].as_array().unwrap();
+        assert_eq!(sent.len(), 25);
+        assert_eq!(sent[0]["name"], "Track 0");
+        assert_eq!(sent[0]["value"], "t:0");
+    }
 }

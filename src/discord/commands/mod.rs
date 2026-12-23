@@ -11,6 +11,7 @@ pub mod play;
 pub mod queue;
 pub mod settings;
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use serenity::all::GuildId;
@@ -77,6 +78,9 @@ const DISCORD_LOCALES: &[&str] = &[
 /// Discord's ceiling on a description, in characters.
 const DESCRIPTION_MAX: usize = 100;
 
+/// A text in each of Discord's languages, as poise takes them.
+type Translations = Cow<'static, [(Cow<'static, str>, Cow<'static, str>)]>;
+
 /// The commands with their descriptions localized from the `discord` catalog: a command's
 /// description at `discord:commands.<name>.description`, a parameter's at
 /// `discord:commands.<name>.params.<param>`. Names stay English so `/play` is `/play` everywhere.
@@ -85,15 +89,9 @@ pub fn localized(
 ) -> Vec<poise::Command<Data, Error>> {
     for c in &mut commands {
         let base = format!("discord:commands.{}", c.name);
-        fill(
-            &mut c.description_localizations,
-            &format!("{base}.description"),
-        );
+        c.description_localizations = translations(&format!("{base}.description"));
         for p in &mut c.parameters {
-            fill(
-                &mut p.description_localizations,
-                &format!("{base}.params.{}", p.name),
-            );
+            p.description_localizations = translations(&format!("{base}.params.{}", p.name));
         }
     }
     commands
@@ -101,17 +99,19 @@ pub fn localized(
 
 /// Every Discord locale's rendering of `key` that differs from the English, kept to Discord's
 /// length. A key the catalog lacks, or a locale that falls back to English, adds nothing.
-fn fill(into: &mut std::collections::HashMap<String, String>, key: &str) {
+fn translations(key: &str) -> Translations {
     let english = chordia_i18n::t0("en", key);
     if english == key {
-        return;
+        return Translations::default();
     }
-    for locale in DISCORD_LOCALES {
-        let text = chordia_i18n::t0(locale, key);
-        if text != key && text != english && text.chars().count() <= DESCRIPTION_MAX {
-            into.insert((*locale).to_string(), text);
-        }
-    }
+    DISCORD_LOCALES
+        .iter()
+        .map(|locale| (Cow::Borrowed(*locale), chordia_i18n::t0(locale, key)))
+        .filter(|(_, text)| {
+            text != key && *text != english && text.chars().count() <= DESCRIPTION_MAX
+        })
+        .map(|(locale, text)| (locale, Cow::Owned(text)))
+        .collect()
 }
 
 /// The bot's icon set, for views that have no player snapshot to take it from.
@@ -209,6 +209,13 @@ pub async fn on_error(error: poise::FrameworkError<'_, Data, Error>) {
 mod tests {
     use super::*;
 
+    fn in_locale<'a>(texts: &'a Translations, locale: &str) -> Option<&'a str> {
+        texts
+            .iter()
+            .find(|(l, _)| l == locale)
+            .map(|(_, text)| text.as_ref())
+    }
+
     /// The catalog's English is the code's: a description edited in one place and not the
     /// other would hand translators a stale source.
     #[test]
@@ -236,9 +243,7 @@ mod tests {
         let commands = localized(all());
         for c in &commands {
             for locale in ["de", "fr", "es-ES", "pt-BR", "ja", "ko"] {
-                let d = c
-                    .description_localizations
-                    .get(locale)
+                let d = in_locale(&c.description_localizations, locale)
                     .unwrap_or_else(|| panic!("/{} has no {locale} description", c.name));
                 assert!(
                     d.chars().count() <= DESCRIPTION_MAX,
@@ -248,7 +253,7 @@ mod tests {
                 // A parameter that is only a range ("0–150") reads the same in every language and
                 // carries nothing; the rest are translated and within the limit.
                 for p in &c.parameters {
-                    if let Some(d) = p.description_localizations.get(locale) {
+                    if let Some(d) = in_locale(&p.description_localizations, locale) {
                         assert!(
                             d.chars().count() <= DESCRIPTION_MAX,
                             "/{} {}",
@@ -269,8 +274,8 @@ mod tests {
                 }
             }
             // English-speaking regions read the source and carry nothing extra.
-            assert!(!c.description_localizations.contains_key("en-GB"));
-            assert!(!c.description_localizations.contains_key("en-US"));
+            assert_eq!(in_locale(&c.description_localizations, "en-GB"), None);
+            assert_eq!(in_locale(&c.description_localizations, "en-US"), None);
             // Names stay English everywhere.
             assert!(c.name_localizations.is_empty());
         }

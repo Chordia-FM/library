@@ -108,7 +108,7 @@ async fn run_once(identity: &Arc<Identity>) -> anyhow::Result<Exit> {
             commands: commands::localized(commands::all()),
             // Before any command body: the server has to be one the library owner allowed.
             command_check: Some(|ctx| Box::pin(commands::allowed_guild(ctx))),
-            event_handler: |ctx, event, fw, data| Box::pin(on_event(ctx, event, fw, data)),
+            event_handler: |fw, event| Box::pin(on_event(fw.serenity_context, event, fw.user_data)),
             on_error: |e| Box::pin(commands::on_error(e)),
             ..Default::default()
         })
@@ -379,7 +379,6 @@ async fn register_commands(
 async fn on_event(
     ctx: &serenity::all::Context,
     event: &FullEvent,
-    _framework: poise::FrameworkContext<'_, Data, Error>,
     identity: &Data,
 ) -> Result<(), Error> {
     match event {

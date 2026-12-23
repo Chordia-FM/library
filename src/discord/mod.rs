@@ -10,7 +10,7 @@
 //!
 //! ## Crate choices, and why
 //!
-//! - **serenity 0.12 + poise 0.6** for the gateway and slash commands. serenity 0.12 predates
+//! - **serenity 0.12 + poise 0.7** for the gateway and slash commands. serenity 0.12 predates
 //!   Discord's Components V2, so every message body is built by [`ui::v2`] as JSON and sent through
 //!   serenity's raw `Http` methods, which accept any `Serialize`. serenity skips unknown top-level
 //!   component kinds when it parses messages back, so the two coexist.

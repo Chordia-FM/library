@@ -93,7 +93,7 @@ serenity = { version = "0.12.5", default-features = false, features = [
     "utils",
     "voice",
 ], optional = true }
-poise = { version = "0.6.2", default-features = false, features = ["cache", "handle_panics"], optional = true }
+poise = { version = "0.7.1", default-features = false, features = ["cache", "handle_panics"], optional = true }
 # Voice. DAVE (Discord's mandatory voice E2EE) is built in and pure Rust; Opus encoding goes through
 # `opus2` → `libopus_sys`, which links a system libopus via pkg-config or builds it from source with cmake.
 songbird = { version = "0.6.0", optional = true }

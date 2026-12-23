@@ -10,7 +10,7 @@ ignore = [
   # rustls-pki-types. Transitive via axum-server / rustls.
   "RUSTSEC-2025-0134",
 
-  # ---- Discord bot (feature `discord`): serenity 0.12 / poise 0.6 / songbird 0.6 tree ----
+  # ---- Discord bot (feature `discord`): serenity 0.12 / poise 0.7 / songbird 0.6 tree ----
   # derivative — unmaintained, no vulnerability (RUSTSEC-2024-0388). A proc macro used at compile
   # time by poise and songbird; nothing of it ships in the binary.
   "RUSTSEC-2024-0388",

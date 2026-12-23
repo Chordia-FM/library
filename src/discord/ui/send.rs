@@ -31,26 +31,23 @@ pub async fn respond(ctx: Context<'_>, mut msg: Message) -> anyhow::Result<()> {
     let poise::Context::Application(app) = ctx else {
         anyhow::bail!("prefix commands are not supported");
     };
+    let http = &ctx.serenity_context().http;
     let files = msg.take_attachments();
     let body = msg.body();
     if app
         .has_sent_initial_response
         .load(std::sync::atomic::Ordering::SeqCst)
     {
-        app.serenity_context
-            .http
-            .edit_original_interaction_response(&app.interaction.token, &body, files)
+        http.edit_original_interaction_response(&app.interaction.token, &body, files)
             .await?;
     } else {
-        app.serenity_context
-            .http
-            .create_interaction_response(
-                app.interaction.id,
-                &app.interaction.token,
-                &json!({ "type": 4, "data": body }),
-                files,
-            )
-            .await?;
+        http.create_interaction_response(
+            app.interaction.id,
+            &app.interaction.token,
+            &json!({ "type": 4, "data": body }),
+            files,
+        )
+        .await?;
         app.has_sent_initial_response
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -63,11 +60,10 @@ pub async fn followup(ctx: Context<'_>, mut msg: Message) -> anyhow::Result<()> 
     let poise::Context::Application(app) = ctx else {
         anyhow::bail!("prefix commands are not supported");
     };
+    let http = &ctx.serenity_context().http;
     let files = msg.take_attachments();
     let body = msg.body();
-    app.serenity_context
-        .http
-        .create_followup_message(&app.interaction.token, &body, files)
+    http.create_followup_message(&app.interaction.token, &body, files)
         .await?;
     Ok(())
 }
