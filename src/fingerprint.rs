@@ -34,6 +34,7 @@
 //! [`crate::catalog::find_track_by_acoustid`] match an owned copy across encodings — the preferred
 //! own-copy layer, above content-hash and fuzzy matching.
 
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -51,6 +52,14 @@ use crate::pairing::{HubClient, IdentifyOutcome, PairingCredentials};
 const BATCH: i64 = 25;
 /// Idle wait when there's nothing to do (or identification isn't available).
 const IDLE_SECS: u64 = 300;
+/// How long a track AcoustID has no match for is left alone. Its database grows by what people
+/// submit, so the answer can change, but not by tomorrow.
+const NO_MATCH_RETRY_SECS: i64 = 30 * 24 * 60 * 60;
+/// How long a file `fpcalc` cannot read is left alone: it may have been halfway through a copy.
+const UNREADABLE_RETRY_SECS: i64 = 24 * 60 * 60;
+/// How long a track is left alone when the lookup itself failed. Short, as nothing was learned about
+/// the track, but long enough that the others have their turn first.
+const FAILED_RETRY_SECS: i64 = 60 * 60;
 /// Minimum gap between identify requests, in milliseconds.
 ///
 /// **On [`Resolver::Local`] this is AcoustID's published rate limit and not a courtesy**: at most
@@ -85,6 +94,23 @@ pub struct Fingerprint {
     pub fingerprint: String,
 }
 
+/// The `fpcalc` program itself could not be started. That says nothing about the track it was started
+/// for, so a pass ends at the first one instead of failing the same way for every file.
+#[derive(Debug, thiserror::Error)]
+#[error("starting fpcalc ({path}): {source}")]
+struct FpcalcMissing {
+    path: String,
+    source: std::io::Error,
+}
+
+/// The exit code with which `fpcalc` says that decoding ended in an error, but that it has a
+/// fingerprint nonetheless.
+///
+/// Not a rare one: with FFmpeg 5 and later, Chromaprint 1.5.1 (what Debian and Ubuntu ship) takes the
+/// end of the file for such an error, so it leaves this way for every song shorter than the two
+/// minutes it listens to. The fingerprint is whole.
+const FPCALC_HAS_A_RESULT: i32 = 3;
+
 /// Run `fpcalc -json <path>` and parse its `{duration, fingerprint}` output.
 ///
 /// Unchanged by the move to Hub-side lookup, and deliberately so: this is the step that opens the
@@ -100,8 +126,15 @@ pub async fn compute(path: &Path, fpcalc_path: &str) -> anyhow::Result<Fingerpri
         .arg(path)
         .output()
         .await
-        .map_err(|e| anyhow::anyhow!("spawning fpcalc ({fpcalc_path}): {e}"))?;
-    if !out.status.success() {
+        .map_err(|source| match source.kind() {
+            ErrorKind::NotFound | ErrorKind::PermissionDenied => FpcalcMissing {
+                path: fpcalc_path.to_string(),
+                source,
+            }
+            .into(),
+            _ => anyhow::anyhow!("spawning fpcalc ({fpcalc_path}): {source}"),
+        })?;
+    if !out.status.success() && out.status.code() != Some(FPCALC_HAS_A_RESULT) {
         anyhow::bail!(
             "fpcalc failed ({}): {}",
             out.status,
@@ -167,20 +200,42 @@ pub fn start_identification(state: AppState) {
         // one track, so it is worth remembering: it stops us re-asking a guaranteed-501 question
         // every five minutes, and it is what promotes the local key to the active route.
         let mut hub_has_key = true;
+        // So that a missing program is one line in the log, not one every pass.
+        let mut fpcalc_missing = false;
         loop {
             let Some(resolver) = Resolver::pick(&state, hub_has_key).await else {
                 tokio::time::sleep(Duration::from_secs(IDLE_SECS)).await;
                 continue;
             };
 
-            match identify_batch(&state, &resolver).await {
-                Ok(0) => tokio::time::sleep(Duration::from_secs(IDLE_SECS)).await,
-                Ok(n) => {
-                    info!(
-                        identified = n,
-                        via = resolver.label(),
-                        "acoustid: identified tracks"
-                    )
+            match identify_batch(&state, &resolver, BATCH).await {
+                Ok(pass) => {
+                    if pass.tried > 0 {
+                        fpcalc_missing = false;
+                    }
+                    if pass.identified > 0 {
+                        info!(
+                            identified = pass.identified,
+                            tried = pass.tried,
+                            via = resolver.label(),
+                            "acoustid: identified tracks"
+                        );
+                    }
+                    // On to the next ones, unless nothing is due or the lookups are failing.
+                    if pass.tried == 0 || pass.failed > 0 {
+                        tokio::time::sleep(Duration::from_secs(IDLE_SECS)).await;
+                    }
+                }
+                Err(e) if e.is::<FpcalcMissing>() => {
+                    if !fpcalc_missing {
+                        fpcalc_missing = true;
+                        warn!(
+                            error = %e,
+                            "tracks cannot be identified without Chromaprint's fpcalc; install it \
+                             (Debian and Ubuntu: libchromaprint-tools) or set [acoustid] fpcalc_path"
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_secs(IDLE_SECS)).await;
                 }
                 // Not an error: this Hub does not offer identification. Stop asking it — but only
                 // the Hub is ruled out, not identification itself. If a local key is configured the
@@ -230,10 +285,23 @@ struct PendingRow {
     path: String,
 }
 
-/// Identify up to `BATCH` tracks that have no AcoustID yet, storing the authoritative recording id,
+/// What one pass did.
+#[derive(Debug, Default, PartialEq)]
+struct Pass {
+    /// Tracks that were due and had their turn, whatever came of it.
+    tried: u32,
+    identified: u32,
+    /// Lookups that got no answer at all.
+    failed: u32,
+}
+
+/// Identify up to `batch` tracks that have no AcoustID yet, storing the authoritative recording id,
 /// track/disc position, and album info (which the metadata organize/dedupe need), then placing the
-/// file on disk now that it's complete. Returns how many were resolved.
-async fn identify_batch(state: &AppState, resolver: &Resolver) -> anyhow::Result<u32> {
+/// file on disk now that it's complete.
+///
+/// A track that stays without one is put off ([`try_again_in`]), so the next pass gets to the tracks
+/// behind it.
+async fn identify_batch(state: &AppState, resolver: &Resolver, batch: i64) -> anyhow::Result<Pass> {
     let hub = HubClient::new(state.config.backend_url.clone(), state.http.clone());
 
     let rows: Vec<PendingRow> = sqlx::query_as(
@@ -244,23 +312,23 @@ async fn identify_batch(state: &AppState, resolver: &Resolver) -> anyhow::Result
          JOIN library_tracks lt ON lt.track_id = t.id AND lt.library_id = fp.library_id \
          LEFT JOIN albums al ON al.id = t.album_id \
          WHERE t.acoustid IS NULL \
-         GROUP BY t.id LIMIT ?",
+           AND (t.identify_after IS NULL OR t.identify_after <= unixepoch()) \
+         GROUP BY t.id ORDER BY t.identify_after, t.id LIMIT ?",
     )
-    .bind(BATCH)
+    .bind(batch)
     .fetch_all(&state.db)
     .await?;
 
-    if rows.is_empty() {
-        return Ok(0);
-    }
-
-    let mut resolved = 0u32;
+    let mut pass = Pass::default();
     for r in rows {
         // Audio is read here and nowhere else. Everything past this line is a hash.
         let fp = match compute(Path::new(&r.path), &state.config.acoustid.fpcalc_path).await {
             Ok(fp) => fp,
+            Err(e) if e.is::<FpcalcMissing>() => return Err(e),
             Err(e) => {
                 warn!(track = %r.id, error = %e, "fpcalc failed - skipping");
+                pass.tried += 1;
+                try_again_in(state, &r.id, UNREADABLE_RETRY_SECS).await?;
                 continue;
             }
         };
@@ -289,17 +357,34 @@ async fn identify_batch(state: &AppState, resolver: &Resolver) -> anyhow::Result
         match outcome {
             Ok(IdentifyOutcome::Identified(identity)) => {
                 apply_identity(state, &r, &identity).await?;
-                resolved += 1;
+                pass.identified += 1;
             }
-            Ok(IdentifyOutcome::NoMatch) => { /* leave NULL and retry on a much later run */ }
+            Ok(IdentifyOutcome::NoMatch) => {
+                try_again_in(state, &r.id, NO_MATCH_RETRY_SECS).await?;
+            }
             // Abort the whole pass, not just this track: the answer is a property of the Hub, so
             // every remaining track in the batch would get it too.
             Ok(IdentifyOutcome::NotConfigured) => return Err(NotConfigured.into()),
             // Never swallowed into "no match" — the library has to know this is worth retrying.
-            Err(e) => warn!(track = %r.id, error = %e, "identify request failed"),
+            Err(e) => {
+                warn!(track = %r.id, error = %e, "identify request failed");
+                pass.failed += 1;
+                try_again_in(state, &r.id, FAILED_RETRY_SECS).await?;
+            }
         }
+        pass.tried += 1;
     }
-    Ok(resolved)
+    Ok(pass)
+}
+
+/// Leave a track that got no AcoustID this time alone for `secs`.
+async fn try_again_in(state: &AppState, track_id: &str, secs: i64) -> anyhow::Result<()> {
+    sqlx::query("UPDATE tracks SET identify_after = unixepoch() + ? WHERE id = ?")
+        .bind(secs)
+        .bind(track_id)
+        .execute(&state.db)
+        .await?;
+    Ok(())
 }
 
 /// Resolve a fingerprint to an identity by calling AcoustID directly — the standalone path, used
@@ -622,5 +707,203 @@ mod tests {
                 "releases": [{ "title": "X", "id": "rel", "date": {"year": 70000} }] }] }]
         });
         assert_eq!(parse_lookup(&body, "", "").unwrap().year, None);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Whole passes: a real database, a stand-in for the Hub over HTTP and one for `fpcalc`.
+    // -----------------------------------------------------------------------------------------
+
+    use std::sync::{Arc, Mutex};
+
+    use axum::response::IntoResponse;
+
+    use crate::config::Config;
+
+    /// The titles the Hub was asked about, in order.
+    type Asked = Arc<Mutex<Vec<String>>>;
+
+    /// A Hub that recognises the track called "Known" and has never heard of any other.
+    async fn hub() -> (String, Asked) {
+        let asked = Asked::default();
+        let log = asked.clone();
+        let app = axum::Router::new().route(
+            "/v1/catalog/identify",
+            axum::routing::post(move |axum::Json(req): axum::Json<IdentifyRequest>| {
+                let title = req.title.unwrap_or_default();
+                log.lock().unwrap().push(title.clone());
+                async move {
+                    if title != "Known" {
+                        return axum::http::StatusCode::NO_CONTENT.into_response();
+                    }
+                    axum::Json(IdentifyResponse {
+                        acoustid: "acid-1".into(),
+                        album: Some("Faces".into()),
+                        track_no: Some(13),
+                        ..Default::default()
+                    })
+                    .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (base, asked)
+    }
+
+    /// A library paired to `hub`, holding one track without an album for each title.
+    async fn library(hub: String, fpcalc: &str, titles: &[&str]) -> (AppState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::embedded(dir.path().to_path_buf());
+        config.backend_url = Some(hub);
+        config.metadata_storage = MetadataStorage::Hub;
+        config.acoustid.fpcalc_path = fpcalc.to_string();
+        PairingCredentials {
+            server_id: uuid::Uuid::nil(),
+            server_api_key: "test-server-key".into(),
+            management_token: "test-token".into(),
+        }
+        .save(dir.path())
+        .unwrap();
+        let state = AppState::new(&config).await.unwrap();
+
+        let run = async |sql: &'static str, binds: &[&str]| {
+            let query = binds.iter().fold(sqlx::query(sql), |q, b| q.bind(*b));
+            query.execute(&state.db).await.unwrap();
+        };
+        run(
+            "INSERT INTO libraries (id, name, path) VALUES ('lib', 'Music', '/music')",
+            &[],
+        )
+        .await;
+        run(
+            "INSERT INTO artists (id, name, name_normalized) VALUES ('ar', 'Mac', 'mac')",
+            &[],
+        )
+        .await;
+        for (i, title) in titles.iter().enumerate() {
+            let (id, path) = (format!("t{i}"), format!("/music/{title}.flac"));
+            run(
+                "INSERT INTO files (content_hash, codec, sample_rate_hz, bit_depth, channels, \
+                     lossless, duration_ms) VALUES (?, 'flac', 44100, 16, 2, 1, 215000)",
+                &[&id],
+            )
+            .await;
+            run(
+                "INSERT INTO tracks (id, content_hash, title, title_norm, duration_ms, artist_id) \
+                     VALUES (?1, ?1, ?2, ?2, 215000, 'ar')",
+                &[&id, title],
+            )
+            .await;
+            run(
+                "INSERT INTO file_paths (id, content_hash, library_id, path) \
+                     VALUES (?1, ?1, 'lib', ?2)",
+                &[&id, &path],
+            )
+            .await;
+            run(
+                "INSERT INTO library_tracks (library_id, track_id) VALUES ('lib', ?)",
+                &[&id],
+            )
+            .await;
+        }
+        (state, dir)
+    }
+
+    fn fake_fpcalc() -> String {
+        let name = if cfg!(windows) {
+            "fpcalc.cmd"
+        } else {
+            "fpcalc"
+        };
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    async fn resolver(state: &AppState) -> Resolver {
+        Resolver::pick(state, true).await.expect("paired to a Hub")
+    }
+
+    /// Tracks nothing is known about must not keep the ones behind them from their turn, however
+    /// many there are: here the first two passes are full of them.
+    #[tokio::test]
+    async fn tracks_without_an_answer_make_room_for_the_next_ones() {
+        let (hub, asked) = hub().await;
+        let titles = ["Unknown 1", "broken", "Unknown 2", "Unknown 3", "Known"];
+        let (state, _dir) = library(hub, &fake_fpcalc(), &titles).await;
+        let resolver = resolver(&state).await;
+
+        let mut passes = Vec::new();
+        for _ in 0..4 {
+            passes.push(identify_batch(&state, &resolver, 2).await.unwrap());
+        }
+        let tried: Vec<_> = passes.iter().map(|p| (p.tried, p.identified)).collect();
+        assert_eq!(tried, [(2, 0), (2, 0), (1, 1), (0, 0)]);
+        // Each once, and the file that could not be read never got as far as the Hub.
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["Unknown 1", "Unknown 2", "Unknown 3", "Known"]
+        );
+
+        // The track without an album has one now, from its sound alone.
+        let (acoustid, album, track_no): (String, String, i64) = sqlx::query_as(
+            "SELECT t.acoustid, al.title, t.track_no FROM tracks t \
+             JOIN albums al ON al.id = t.album_id WHERE t.title = 'Known'",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            (acoustid.as_str(), album.as_str(), track_no),
+            ("acid-1", "Faces", 13)
+        );
+
+        // And the rest are not given up on: a day later the file is tried again, a month later all.
+        for (days, due) in [(1, 1), (29, 4)] {
+            sqlx::query("UPDATE tracks SET identify_after = identify_after - 86400 * ?")
+                .bind(days)
+                .execute(&state.db)
+                .await
+                .unwrap();
+            let pass = identify_batch(&state, &resolver, BATCH).await.unwrap();
+            assert_eq!((pass.tried, pass.failed), (due, 0), "{days} days on");
+        }
+    }
+
+    /// Without the program no track is at fault: the pass ends at once, and every track is still due
+    /// when the program is there.
+    #[tokio::test]
+    async fn a_missing_fpcalc_ends_the_pass_and_costs_no_track_its_turn() {
+        let (hub, asked) = hub().await;
+        let (mut state, _dir) =
+            library(hub, "no-such-program-as-fpcalc", &["Unknown", "Known"]).await;
+        let resolver = resolver(&state).await;
+
+        let err = identify_batch(&state, &resolver, BATCH).await.unwrap_err();
+        assert!(err.is::<FpcalcMissing>(), "{err:#}");
+        assert!(asked.lock().unwrap().is_empty());
+
+        let mut config = (*state.config).clone();
+        config.acoustid.fpcalc_path = fake_fpcalc();
+        state.config = Arc::new(config);
+        let pass = identify_batch(&state, &resolver, BATCH).await.unwrap();
+        assert_eq!((pass.tried, pass.identified), (2, 1));
+    }
+
+    /// A Hub that is down teaches nothing about a track, so it is asked again soon, not in a month.
+    #[tokio::test]
+    async fn a_failed_lookup_is_tried_again_within_the_hour() {
+        let (state, _dir) = library("http://127.0.0.1:9".into(), &fake_fpcalc(), &["Known"]).await;
+        let resolver = resolver(&state).await;
+        let pass = identify_batch(&state, &resolver, BATCH).await.unwrap();
+        assert_eq!((pass.tried, pass.failed), (1, 1));
+        let wait: i64 = sqlx::query_scalar("SELECT identify_after - unixepoch() FROM tracks")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert!((3_000..=3_600).contains(&wait), "{wait} s");
     }
 }
