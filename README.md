@@ -65,7 +65,8 @@ docker compose -f compose.prod.yaml logs library
 ### On Linux, without Docker
 
 One file that needs nothing else installed, on any distribution. Lower quality tiers and volume
-levelling use `ffmpeg` when it is there.
+levelling use `ffmpeg` when it is there, and songs without an album are recognised by their sound with
+Chromaprint's `fpcalc` (`libchromaprint-tools` on Debian and Ubuntu).
 
 ```bash
 mkdir -p ~/chordia/data && cd ~/chordia

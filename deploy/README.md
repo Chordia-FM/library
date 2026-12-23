@@ -52,7 +52,7 @@ folders to index. Pairing credentials persist in the `library-data` volume, so k
   to keep it untouched). Point `MUSIC_DIR` at a folder of music (any format `symphonia` decodes); the
   setup flow scans it.
 - **ffmpeg** is bundled in the image (needed only for the lower quality tiers; the `Original` tier is
-  bit-perfect passthrough).
+  bit-perfect passthrough), and so is Chromaprint's **fpcalc**, which recognises songs by their sound.
 - **Persistence:** the `library-data` volume holds the SQLite index, transcode cache, and pairing
   credentials. Back it up or you'll re-pair and re-scan.
 - **Updating:** `docker compose -f compose.prod.yaml pull && docker compose -f compose.prod.yaml up -d`.

@@ -1,6 +1,6 @@
 # Multi-stage build for the self-hosted library server.
 # Includes ffmpeg in the runtime image for the (opt-in) transcode tiers and the Discord bot's
-# fallback decoder.
+# fallback decoder, and Chromaprint's fpcalc, which songs are identified by.
 #
 # POLYREPO: this crate depends on the sibling crates `chordia-contracts` (../contracts) and
 # `chordia-i18n` (../i18n) via path dependencies, so build with the WORKSPACE ROOT as the context
@@ -33,8 +33,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates ffmpeg \
-    && rm -rf /var/lib/apt/lists/*
+    && apt-get install -y --no-install-recommends ca-certificates ffmpeg libchromaprint-tools \
+    && rm -rf /var/lib/apt/lists/* \
+    # The library starts these by name and does without the ones it cannot find, so an image that
+    # lacks one looks healthy. Here the build fails instead.
+    && ffmpeg -version && fpcalc -version
 COPY --from=builder /build/chordia-library /usr/local/bin/chordia-library
 # Music is mounted read-only; data_dir holds the SQLite index + cache + credentials.
 VOLUME ["/music", "/data"]
