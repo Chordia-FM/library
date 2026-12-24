@@ -209,18 +209,10 @@ pub async fn prune_missing(db: &SqlitePool, library_id: &str) {
 /// path look absent, and this would then delete the whole library.
 async fn prune_superseded(db: &SqlitePool, library_id: &str) -> u64 {
     // Membership first: this library no longer reaches that content through any path of its own.
-    let dropped = sqlx::query(
-        "DELETE FROM library_tracks \
-          WHERE library_id = ?1 \
-            AND track_id IN ( \
-                SELECT t.id FROM tracks t \
-                 WHERE NOT EXISTS ( \
-                     SELECT 1 FROM file_paths fp \
-                      WHERE fp.content_hash = t.content_hash AND fp.library_id = ?1))",
-    )
-    .bind(library_id)
-    .execute(db)
-    .await;
+    let dropped = sqlx::query(DROP_SUPERSEDED_MEMBERSHIPS)
+        .bind(library_id)
+        .execute(db)
+        .await;
     let dropped = match dropped {
         Ok(r) => r.rows_affected(),
         Err(e) => {
@@ -232,19 +224,26 @@ async fn prune_superseded(db: &SqlitePool, library_id: &str) -> u64 {
     // Then the row itself, but only once NO library reaches it and NO path anywhere points at it.
     // Both clauses are load-bearing: another library may still hold the same content, and a path in
     // another library must keep the metadata alive even if this one dropped its membership.
-    if let Err(e) = sqlx::query(
-        "DELETE FROM tracks \
-          WHERE NOT EXISTS (SELECT 1 FROM library_tracks lt WHERE lt.track_id = tracks.id) \
-            AND NOT EXISTS ( \
-                SELECT 1 FROM file_paths fp WHERE fp.content_hash = tracks.content_hash)",
-    )
-    .execute(db)
-    .await
-    {
+    if let Err(e) = sqlx::query(DELETE_UNREACHABLE_TRACKS).execute(db).await {
         warn!(library_id, error = %e, "prune: deleting superseded tracks failed");
     }
     dropped
 }
+
+// Both statements hold the database's write lock while they run, at every start and every rescan.
+// Each `NOT IN` list is read once and then looked up. Written as `NOT EXISTS`, SQLite looked for
+// each track among ALL files of its library: 22 seconds on 17,500 songs, during which every other
+// write failed with "database is locked". `NOT IN` is only safe because these columns are NOT NULL.
+const DROP_SUPERSEDED_MEMBERSHIPS: &str = "DELETE FROM library_tracks \
+      WHERE library_id = ?1 \
+        AND track_id IN ( \
+            SELECT t.id FROM tracks t \
+             WHERE t.content_hash NOT IN ( \
+                 SELECT fp.content_hash FROM file_paths fp WHERE fp.library_id = ?1))";
+
+const DELETE_UNREACHABLE_TRACKS: &str = "DELETE FROM tracks \
+      WHERE id NOT IN (SELECT lt.track_id FROM library_tracks lt) \
+        AND content_hash NOT IN (SELECT fp.content_hash FROM file_paths fp)";
 
 async fn path_unchanged(db: &SqlitePool, library_id: &str, path: &Path) -> bool {
     let (mtime_ns, size_bytes) = index::file_freshness(path).await;
@@ -537,7 +536,7 @@ mod prune_tests {
     }
 
     /// Another library still reaching the same bytes keeps the row alive, even though THIS library
-    /// no longer has a path to it. Both `NOT EXISTS` clauses in the delete exist for this case.
+    /// no longer has a path to it. Both `NOT IN` clauses in the delete exist for this case.
     #[tokio::test]
     async fn content_another_library_still_holds_is_kept() {
         let db = mem_db().await;
@@ -561,5 +560,31 @@ mod prune_tests {
             vec!["Shared".to_string()],
             "a track another library still reaches through its own path was deleted"
         );
+    }
+
+    /// The clean-up runs at every start and holds the write lock, so it must not get slower with
+    /// the square of the library: no part of it may be worked out again for each track.
+    #[tokio::test]
+    async fn the_clean_up_reads_each_table_once() {
+        // The real tables: which index SQLite picks depends on the ones that exist.
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+
+        for statement in [DROP_SUPERSEDED_MEMBERSHIPS, DELETE_UNREACHABLE_TRACKS] {
+            let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN {statement}"
+            )))
+            .bind("lib")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+            assert!(!plan.is_empty());
+            for (_, _, _, step) in plan {
+                assert!(
+                    !step.contains("CORRELATED"),
+                    "worked out again for each track: {step}\n{statement}"
+                );
+            }
+        }
     }
 }
