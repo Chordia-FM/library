@@ -53,6 +53,23 @@ async fn wait_for_a_track(server: &embedded::Embedded) -> String {
     panic!("the initial scan never indexed the fixture");
 }
 
+/// The same, for one folder: a second folder's scan is spawned as well.
+async fn wait_for_the_scan_of(server: &embedded::Embedded, folder: &str) {
+    for _ in 0..100 {
+        let tracks: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM library_tracks WHERE library_id = ?")
+                .bind(folder)
+                .fetch_one(&server.state.db)
+                .await
+                .expect("query");
+        if tracks > 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the scan of {folder} never found the fixture");
+}
+
 #[tokio::test]
 async fn a_folder_outside_the_data_directory_is_indexed_and_streams() {
     let (server, _dir) = library().await;
@@ -215,4 +232,132 @@ async fn a_second_run_gets_a_different_token() {
     let (second, _b) = library().await;
     assert_ne!(first.token, second.token);
     assert_ne!(first.port, second.port);
+}
+
+/// `GET {path}` with the session token, as the desktop app's own pages send it.
+async fn get(server: &embedded::Embedded, path: &str) -> reqwest::Response {
+    reqwest::Client::new()
+        .get(format!("{}{path}", server.endpoint()))
+        .bearer_auth(&server.token)
+        .send()
+        .await
+        .expect("request")
+}
+
+/// Everything "This device" asks for, in the order it asks: the folders, what is in them, one song
+/// with its credits, and its sound.
+///
+/// Asserts the names of the folders and that each holds the fixture, and that the song plays.
+async fn this_device_shows(server: &embedded::Embedded, names: &[&str]) {
+    let response = get(server, "/v1/libraries").await;
+    assert_eq!(response.status(), 200);
+    let folders: serde_json::Value = response.json().await.expect("json");
+    let folders = folders.as_array().expect("a list");
+    let listed: Vec<_> = folders.iter().filter_map(|f| f["name"].as_str()).collect();
+    assert_eq!(listed, names);
+
+    for folder in folders {
+        assert_eq!(folder["track_count"], 1);
+        let id = folder["id"].as_str().expect("folder id");
+        let response = get(server, &format!("/v1/libraries/{id}/tracks")).await;
+        assert_eq!(response.status(), 200);
+        let tracks: serde_json::Value = response.json().await.expect("json");
+        assert_eq!(tracks.as_array().map(Vec::len), Some(1));
+
+        let track = tracks[0]["id"].as_str().expect("track id");
+        for path in [
+            format!("/v1/tracks/{track}"),
+            format!("/v1/tracks/{track}/credits"),
+            format!("/v1/stream/{track}"),
+        ] {
+            assert_eq!(get(server, &path).await.status(), 200, "{path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn this_device_lists_every_added_folder_and_its_songs() {
+    // The catalog compared the session's nil library id with `libraries.hub_library_id`, which no
+    // folder added here has: the page stayed empty and every song answered 403, while the stream
+    // endpoint would have played it.
+    let (server, dir) = library().await;
+    wait_for_a_track(&server).await;
+    this_device_shows(&server, &["Music"]).await;
+
+    // Two folders, because giving each one the nil id instead cannot work: `hub_library_id` is
+    // unique, so the second folder would be refused.
+    let more = dir.path().join("More music");
+    std::fs::create_dir_all(&more).expect("second folder");
+    std::fs::copy(dir.path().join("Music/tiny.flac"), more.join("tiny.flac")).expect("fixture");
+    let id = embedded::add_folder(&server.state, "More music", &more)
+        .await
+        .expect("second folder is added");
+    wait_for_the_scan_of(&server, &id).await;
+    this_device_shows(&server, &["More music", "Music"]).await;
+}
+
+#[tokio::test]
+async fn a_folder_stored_by_an_earlier_version_is_listed_too() {
+    // The rows people already have: written by an older app, with no Hub library id. They have to
+    // appear on the first start after the update, without the folder being added again.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let music = dir.path().join("Music");
+    std::fs::create_dir_all(&music).expect("music dir");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/tiny.flac"),
+        music.join("tiny.flac"),
+    )
+    .expect("fixture");
+
+    // The same data directory the app will open, filled in without `embedded::add_folder`.
+    let data = dir.path().join("data");
+    let state = chordia_library::http::AppState::new(&chordia_library::config::Config::embedded(
+        data.clone(),
+    ))
+    .await
+    .expect("database");
+    sqlx::query(
+        "INSERT INTO libraries (id, name, path, hub_library_id) VALUES ('stored', 'Music', ?, NULL)",
+    )
+    .bind(music.to_string_lossy().into_owned())
+    .execute(&state.db)
+    .await
+    .expect("stored folder");
+    state.db.close().await;
+
+    let server = embedded::run(data).await.expect("embedded library starts");
+    wait_for_the_scan_of(&server, "stored").await;
+    this_device_shows(&server, &["Music"]).await;
+}
+
+#[tokio::test]
+async fn the_catalog_is_closed_without_the_session_token() {
+    // The catalog now answers the session with everything on this machine, so what counts is that
+    // nothing else is taken for the session.
+    let (server, _dir) = library().await;
+    let track = wait_for_a_track(&server).await;
+    let folder: String = sqlx::query_scalar("SELECT id FROM libraries")
+        .fetch_one(&server.state.db)
+        .await
+        .expect("folder");
+    let http = reqwest::Client::new();
+
+    for path in [
+        "/v1/libraries".to_string(),
+        format!("/v1/libraries/{folder}/tracks"),
+        format!("/v1/tracks/{track}"),
+        format!("/v1/tracks/{track}/credits"),
+    ] {
+        let url = format!("{}{path}", server.endpoint());
+        let bare = http.get(&url).send().await.expect("request").status();
+        assert_eq!(bare, 401, "{path} answered without a token");
+        let wrong = http
+            .get(&url)
+            .bearer_auth("not-the-token")
+            .send()
+            .await
+            .expect("request")
+            .status();
+        assert_eq!(wrong, 401, "{path} answered a wrong token");
+    }
 }

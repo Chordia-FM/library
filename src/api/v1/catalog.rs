@@ -10,6 +10,11 @@
 //! `LibraryClient` already sent that token on every one of these calls, so this closes the hole
 //! without any client change.
 //!
+//! The desktop app's own session is the one exception to that scope: an embedded library has no Hub,
+//! so its folders have no Hub library to be scoped to, and its one user owns every one of them. Each
+//! check below asks [`CapToken::local`] first, as `stream` and `matcher` do. See
+//! `auth::LocalSession`.
+//!
 //! Filesystem paths are no longer returned here at all. `GET /v1/mgmt/libraries`, behind the
 //! management token, is the only surface that needs them and already provides them.
 
@@ -49,12 +54,15 @@ pub fn router() -> Router<AppState> {
 async fn scope_local_library(
     db: &sqlx::SqlitePool,
     local_library_id: &str,
-    hub_library_id: &str,
+    token: &CapToken,
 ) -> AppResult<()> {
+    if token.local {
+        return Ok(());
+    }
     let count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM libraries WHERE id = ? AND hub_library_id = ?")
             .bind(local_library_id)
-            .bind(hub_library_id)
+            .bind(token.claims.library_id.to_string())
             .fetch_one(db)
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
@@ -65,14 +73,17 @@ async fn scope_local_library(
 }
 
 /// Assert the token was minted for a library that contains this track.
-async fn scope_track(db: &sqlx::SqlitePool, track_id: &str, hub_library_id: &str) -> AppResult<()> {
+async fn scope_track(db: &sqlx::SqlitePool, track_id: &str, token: &CapToken) -> AppResult<()> {
+    if token.local {
+        return Ok(());
+    }
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM library_tracks lt \
          JOIN libraries l ON l.id = lt.library_id \
          WHERE lt.track_id = ? AND l.hub_library_id = ?",
     )
     .bind(track_id)
-    .bind(hub_library_id)
+    .bind(token.claims.library_id.to_string())
     .fetch_one(db)
     .await
     .map_err(|e| AppError::Internal(e.into()))?;
@@ -82,13 +93,18 @@ async fn scope_track(db: &sqlx::SqlitePool, track_id: &str, hub_library_id: &str
     Ok(())
 }
 
-/// `GET /v1/libraries` - the library this token authorizes, without its filesystem path.
+/// `GET /v1/libraries` - the library this token authorizes, or for the local session every folder
+/// on this machine, without filesystem paths.
 async fn list_libraries(
     State(state): State<AppState>,
     token: CapToken,
 ) -> AppResult<Json<serde_json::Value>> {
     let claims = require_action(&token, CapabilityAction::StreamRead)?;
-    let rows = catalog::list_libraries_for_hub(&state.db, &claims.library_id.to_string()).await?;
+    let rows = if token.local {
+        catalog::list_libraries(&state.db).await?
+    } else {
+        catalog::list_libraries_for_hub(&state.db, &claims.library_id.to_string()).await?
+    };
     let out: Vec<_> = rows
         .into_iter()
         .map(|r| {
@@ -109,8 +125,8 @@ async fn list_tracks(
     Path(library_id): Path<String>,
     Query(page): Query<Pagination>,
 ) -> AppResult<Json<Vec<Track>>> {
-    let claims = require_action(&token, CapabilityAction::StreamRead)?;
-    scope_local_library(&state.db, &library_id, &claims.library_id.to_string()).await?;
+    require_action(&token, CapabilityAction::StreamRead)?;
+    scope_local_library(&state.db, &library_id, &token).await?;
     let tracks = catalog::list_tracks(&state.db, &library_id, page.limit, page.offset).await?;
     Ok(Json(tracks))
 }
@@ -121,8 +137,8 @@ async fn get_track(
     token: CapToken,
     Path(track_id): Path<String>,
 ) -> AppResult<Json<Track>> {
-    let claims = require_action(&token, CapabilityAction::StreamRead)?;
-    scope_track(&state.db, &track_id, &claims.library_id.to_string()).await?;
+    require_action(&token, CapabilityAction::StreamRead)?;
+    scope_track(&state.db, &track_id, &token).await?;
     let track = catalog::get_track(&state.db, &track_id)
         .await?
         .ok_or(AppError::NotFound)?;
@@ -144,8 +160,8 @@ async fn track_credits(
     token: CapToken,
     Path(track_id): Path<String>,
 ) -> AppResult<Json<TrackCredits>> {
-    let claims = require_action(&token, CapabilityAction::StreamRead)?;
-    scope_track(&state.db, &track_id, &claims.library_id.to_string()).await?;
+    require_action(&token, CapabilityAction::StreamRead)?;
+    scope_track(&state.db, &track_id, &token).await?;
 
     let rows: Vec<(String, String, i64)> = sqlx::query_as(
         "SELECT name, role, is_org FROM track_credits WHERE track_id = ? ORDER BY ord",
